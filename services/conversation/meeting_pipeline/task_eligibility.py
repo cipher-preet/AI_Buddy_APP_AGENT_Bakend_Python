@@ -148,6 +148,13 @@ class TaskEligibilityReviewer:
         for index, item in enumerate(response.tasks or []):
             item.sourceCandidateIds = aliases.resolve_many(item.sourceCandidateIds, item.evidenceSequences)
             claim = _eligibility_task_claim(item, index, known_ids, ledger, meeting_sequences)
+            if claim is None and str(item.title or "").strip():
+                matched = _best_title_matches(item.title, pending)
+                if matched:
+                    item.sourceCandidateIds = [candidate.candidateId for candidate in matched[:3]]
+                    if not item.evidenceSequences:
+                        item.evidenceSequences = list(matched[0].evidenceSequences)
+                    claim = _eligibility_task_claim(item, index, known_ids, ledger, meeting_sequences)
             if claim is None:
                 continue
             if _task_already_published(claim, existing_tasks + approved):
@@ -302,6 +309,27 @@ def _task_already_published(claim: ArtifactClaim, artifacts: list[ArtifactClaim]
         if _token_overlap(blob, other) >= _TITLE_OVERLAP:
             return True
     return False
+
+
+_TITLE_BIND = 0.34
+
+
+def _best_title_matches(title: str, pending: list[MeetingCandidate]) -> list[MeetingCandidate]:
+    """Bind a task the model wrote when its source ids did not resolve.
+
+    An empty task list still approves nothing. This only attaches a title
+    the reviewer already returned to the closest spoken candidate.
+    """
+    folded = _norm(title)
+    scored: list[tuple[float, MeetingCandidate]] = []
+    for candidate in pending:
+        score = _token_overlap(folded, _norm(candidate.meaning))
+        if score >= _TITLE_BIND:
+            scored.append((score, candidate))
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    if not scored:
+        return []
+    return [scored[0][1]]
 
 
 def _meaning_already_a_task(meaning: str, artifacts: list[ArtifactClaim]) -> bool:

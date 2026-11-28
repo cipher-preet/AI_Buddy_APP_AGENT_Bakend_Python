@@ -322,6 +322,7 @@ class Settings(BaseSettings):
     FINALIZATION_WORKER_CONCURRENCY: int | None = Field(default=None, ge=1, le=64)
     TRANSCRIPT_WINDOW_WORKER_CONCURRENCY: int | None = Field(default=None, ge=1, le=64)
     WINDOW_EXTRACTION_WORKER_CONCURRENCY: int | None = Field(default=None, ge=1, le=64)
+    # One notes job at a time. A wave of meetings waits on the Redis queue.
     PROCESSING_WORKER_CONCURRENCY: int = Field(default=1, ge=1, le=8)
     WORKER_MAX_RETRIES: int = Field(default=5, ge=0, le=100)
     WORKER_GRACEFUL_SHUTDOWN_SECONDS: int = Field(default=30, ge=1, le=600)
@@ -387,7 +388,8 @@ class Settings(BaseSettings):
     EXTRACTION_WINDOW_TARGET_TOKENS: int = Field(default=5000, ge=200, le=100000)
     EXTRACTION_WINDOW_MAX_TOKENS: int = Field(default=7000, ge=200, le=120000)
     EXTRACTION_WINDOW_OVERLAP_RATIO: float = Field(default=0.12, ge=0, le=0.5)
-    MAX_EXTRACTION_CONCURRENCY: int = Field(default=4, ge=1, le=16)
+    # One model call at a time inside that job, so a full queue cannot burst the provider.
+    MAX_EXTRACTION_CONCURRENCY: int = Field(default=1, ge=1, le=16)
     ENABLE_EVENT_PIPELINE: bool = True
     # Previous hierarchical event pipeline. Kept for rollback when
     # ENABLE_MEETING_PIPELINE=false. Instant event-pipeline rollback:

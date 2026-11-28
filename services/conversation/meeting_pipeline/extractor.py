@@ -14,7 +14,13 @@ from services.conversation.meeting_pipeline.schemas import (
     MeetingCandidate,
     MeetingCandidateExtractorResponse,
 )
+from services.llm.errors import provider_pressure
+from services.llm.fallback import FallbackLLMProvider
 from services.llm.router import LLMCapability, LLMRouter
+
+# A real window that the first model leaves empty is asked of the next model.
+# Short greetings stay empty without a second call.
+_STRONG_RETRY_TOKENS = 40
 
 _PROMPT_VERSION = "meeting-candidate-extractor-v1"
 
@@ -64,6 +70,10 @@ class MeetingCandidateExtractor:
             stage="extractor",
             meta={"windowId": window.window_id},
         )
+        if _needs_strong_retry(response, window):
+            recovered = await self._ask_strong_fallback(window, payload, str(model or ""))
+            if recovered is not None:
+                response, provider, model = recovered
         self.last_provider = str(getattr(provider, "name", None) or provider or "unknown")
         self.last_model = str(model or "unknown")
         diagnostics = getattr(provider, "last_structured_diagnostics", None) or {}
@@ -154,6 +164,68 @@ class MeetingCandidateExtractor:
         }
         self.window_records_by_id[window.window_id] = record
         return candidates
+
+    async def _ask_strong_fallback(self, window: ExtractionWindow, payload: dict[str, Any], used_model: str):
+        """Ask the next model when the first one returns no notes for a real window."""
+        later = _later_models(self.router, used_model)
+        if not later:
+            return None
+        print(
+            "Meeting extractor empty answer; trying the next model:",
+            {"windowId": window.window_id, "usedModel": used_model, "next": [item.model for item in later]},
+        )
+        last_error: Exception | None = None
+        answered = False
+        for item in later:
+            single = FallbackLLMProvider(getattr(item.provider, "name", "krutrim"), [item])
+            try:
+                response, provider, model = await generate_structured(
+                    self.router,
+                    LLMCapability.SEMANTIC_EXTRACTION,
+                    _PROMPT_VERSION,
+                    MeetingCandidateExtractorResponse,
+                    payload,
+                    stage="extractor",
+                    meta={"windowId": window.window_id, "strongFallback": True},
+                    forced=(single, item.model),
+                )
+            except Exception as error:
+                last_error = error
+                print(
+                    "Meeting extractor fallback model refused:",
+                    {"windowId": window.window_id, "model": item.model, "error": str(error)[:200]},
+                )
+                continue
+            answered = True
+            if list(getattr(response, "candidates", None) or []):
+                return (response, provider, model)
+        if last_error is not None and not answered and provider_pressure(last_error):
+            raise last_error
+        return None
+
+
+def _needs_strong_retry(response, window: ExtractionWindow) -> bool:
+    if list(getattr(response, "candidates", None) or []):
+        return False
+    return window.token_count >= _STRONG_RETRY_TOKENS and bool((window.text or "").strip())
+
+
+def _later_models(router, used_model: str):
+    method = getattr(router, "_cost_optimized_candidates", None)
+    if not callable(method):
+        return []
+    items = list(method(LLMCapability.SEMANTIC_EXTRACTION) or [])
+    later = []
+    passed = False
+    for item in items:
+        if not passed and item.model == used_model:
+            passed = True
+            continue
+        if passed:
+            later.append(item)
+    if not passed:
+        later = [item for item in items if item.model != used_model]
+    return later
 
 
 def _window_failure_class(

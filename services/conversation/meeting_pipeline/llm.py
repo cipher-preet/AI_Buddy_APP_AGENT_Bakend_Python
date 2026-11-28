@@ -38,11 +38,12 @@ async def generate_structured(
     background: str = "",
     stage: str = "",
     meta: dict[str, Any] | None = None,
+    forced: tuple[Any, str] | None = None,
 ) -> tuple[Any, Any, str]:
     current = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False, default=str)
     estimated = estimate_tokens(background) + estimate_tokens(current)
     started = time.perf_counter()
-    provider, model = router.route(capability)
+    provider, model = forced if forced is not None else router.route(capability)
     response, used_provider, used_model = await _structured_with_recovery(
         router,
         provider,

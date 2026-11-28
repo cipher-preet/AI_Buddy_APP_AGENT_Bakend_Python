@@ -171,6 +171,21 @@ async def run_meeting_pipeline(
                 key=lambda item: min(item.evidenceSequences or [0]),
             )
         ]
+        if not tasks and not notes:
+            rescued_notes, rescued_summary = _notes_from_spoken_lines(
+                sequence_text,
+                conversation_id,
+                space_id,
+            )
+            if rescued_notes:
+                notes = rescued_notes
+                summary = rescued_summary
+                print(
+                    "Meeting transcript kept as notes:",
+                    {"conversationId": conversation_id, "noteCount": len(notes)},
+                )
+        elif notes and not str(summary or "").strip():
+            summary = _summary_from_notes(notes)
         duration_ms = int((time.perf_counter() - started) * 1000)
         provider = consolidator.last_provider or extractor.last_provider
         model = consolidator.last_model or extractor.last_model
@@ -425,6 +440,56 @@ def _to_task(
     )
     task.fingerprint = task_fingerprint(space_id, task)
     return task
+
+
+def _notes_from_spoken_lines(
+    sequence_text: dict[int, str],
+    conversation_id: str,
+    space_id: str,
+) -> tuple[list[ExtractedNote], str]:
+    """Keep the spoken lines when every model returns an empty candidate list.
+
+    A recorded meeting with real speech is saved with notes and a summary
+    taken from the transcript, instead of an empty meeting.
+    """
+    lines: list[tuple[int, str]] = []
+    for sequence in sorted(sequence_text):
+        text = " ".join(str(sequence_text.get(sequence) or "").split())
+        if len(text.split()) < 8:
+            continue
+        lines.append((int(sequence), text))
+    if sum(len(text.split()) for _, text in lines) < 40:
+        return [], ""
+    notes: list[ExtractedNote] = []
+    for sequence, text in lines[:8]:
+        title = text if len(text) <= 90 else text[:87].rsplit(" ", 1)[0]
+        body = text if len(text) <= 700 else text[:697].rsplit(" ", 1)[0]
+        note = ExtractedNote(
+            title=title,
+            body=body,
+            confidence=0.55,
+            sourceConversationId=conversation_id,
+            evidence=[EvidenceSpan(sequenceStart=sequence, sequenceEnd=sequence, text=body[:240])],
+            artifactId=f"note:transcript:{sequence}",
+            sourceWindowId=None,
+            debug={"spaceId": space_id, "transcriptRescue": True},
+        )
+        note.fingerprint = note_fingerprint(space_id, note)
+        notes.append(note)
+    return notes, _summary_from_notes(notes)
+
+
+def _summary_from_notes(notes: list[ExtractedNote]) -> str:
+    text = " ".join(
+        str(note.body or note.title or "").strip()
+        for note in notes[:3]
+        if note.body or note.title
+    )
+    text = " ".join(text.split())
+    if len(text) <= 500:
+        return text
+    shortened = text[:497].rsplit(" ", 1)[0]
+    return shortened or text[:497]
 
 
 def _to_note(item: VerifiedArtifact, conversation_id: str, space_id: str, sequence_text: dict[int, str]) -> ExtractedNote:

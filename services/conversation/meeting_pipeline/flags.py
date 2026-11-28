@@ -50,4 +50,5 @@ def verifier_batch_chars() -> int:
 
 
 def max_extraction_concurrency() -> int:
-    return max(1, min(16, int(getattr(settings, "MAX_EXTRACTION_CONCURRENCY", 4) or 4)))
+    """How many meeting-model calls may run together. The queue holds the rest."""
+    return max(1, min(16, int(getattr(settings, "MAX_EXTRACTION_CONCURRENCY", 1) or 1)))

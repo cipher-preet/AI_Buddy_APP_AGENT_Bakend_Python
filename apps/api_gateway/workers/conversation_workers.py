@@ -554,7 +554,7 @@ async def run_retry_relay() -> None:
     while True:
         try:
             entries = await redis_client.xrange(
-                settings.REDIS_RETRY_STREAM, min="-", max="+", count=50
+                settings.REDIS_RETRY_STREAM, min="-", max="+", count=100
             )
             now = time.time()
             for message_id, fields in entries:

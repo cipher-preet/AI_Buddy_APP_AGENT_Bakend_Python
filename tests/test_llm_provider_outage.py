@@ -2,6 +2,8 @@ import asyncio
 
 from pydantic import BaseModel
 
+from services.conversation.models import ConversationStatus
+from services.conversation.workflow import ConversationProcessingWorkflow
 from services.llm.errors import LLMProviderError, provider_pressure
 from services.llm.pressure import pause_remaining_seconds, reset_provider_pressure
 from services.queue.streams import retry_delay
@@ -258,6 +260,59 @@ def test_overloaded_provider_accepts_one_call_then_the_queue_holds_the_rest():
 
     asyncio.run(run())
     assert posts["count"] == 1
+
+
+def test_a_wave_of_meetings_sends_one_model_call_at_a_time(monkeypatch):
+    from apps.api_gateway.config.setting import settings
+    from services.conversation.meeting_pipeline.pipeline import _extract_windows
+
+    monkeypatch.setattr(settings, "MAX_EXTRACTION_CONCURRENCY", 1)
+    inflight = {"now": 0, "max": 0}
+
+    class _Extractor:
+        async def extract(self, window, conversation_id: str):
+            del window, conversation_id
+            inflight["now"] += 1
+            inflight["max"] = max(inflight["max"], inflight["now"])
+            await asyncio.sleep(0.02)
+            inflight["now"] -= 1
+            return []
+
+    asyncio.run(_extract_windows(_Extractor(), list(range(5)), "meeting"))
+    assert inflight["max"] == 1
+
+
+def test_model_capacity_refusal_keeps_the_meeting_for_a_later_save():
+    class _Repo:
+        def __init__(self):
+            self.status = ConversationStatus.PROCESSING
+
+        async def get_conversation(self, conversation_id):
+            del conversation_id
+            return self
+
+        async def transition(self, conversation_id, target, updates=None):
+            del conversation_id, updates
+            self.status = target
+            return self
+
+    class _Router:
+        def route(self, capability):
+            del capability
+            raise LLMProviderError(
+                'mistral error 429: {"code":"3505","type":"backend_out_of_capacity"}',
+                retryable=True,
+                status_code=429,
+            )
+
+    repo = _Repo()
+    try:
+        asyncio.run(ConversationProcessingWorkflow(repo, _Router()).run("meeting-1"))
+    except LLMProviderError:
+        pass
+    else:
+        raise AssertionError("a capacity refusal should stay on the queue")
+    assert repo.status == ConversationStatus.RETRY_PENDING
 
 
 def test_provider_refusal_waits_before_running_the_whole_job_again():

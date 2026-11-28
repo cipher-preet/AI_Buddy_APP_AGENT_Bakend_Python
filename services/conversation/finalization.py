@@ -37,6 +37,10 @@ class ConversationFinalizationCoordinator:
         if not conversation or conversation.expectedLastSequence is None:
             raise ValueError("Conversation is not ready for finalization")
         if conversation.status in _TERMINAL_CONVERSATION_STATUSES:
+            print(
+                "Finalization already finished:",
+                {"conversationId": conversation_id, "status": conversation.status.value},
+            )
             return
         if conversation.status == ConversationStatus.PARTIAL:
             run = (

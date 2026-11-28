@@ -29,6 +29,8 @@ _SEMANTIC_CAPABILITIES = {
 _SYNTHESIS_CAPABILITIES = {"final_synthesis"}
 _VALIDATION_CAPABILITIES = {"validation"}
 _VALIDATION_FALLBACK_CAPABILITIES = {"fallback"}
+# Last strong model for meeting notes. Tried after the primary so a refusal still saves the meeting.
+_STRONG_MEETING_FALLBACK = ("krutrim", "gpt-oss-120b")
 
 
 def conversation_intelligence_provider_order() -> tuple[str, ...]:
@@ -62,7 +64,7 @@ def conversation_route_spec(capability) -> list[tuple[str, str]]:
         )
         if fallback[0] and fallback[1] and fallback not in pairs:
             pairs.append(fallback)
-        return _with_other_provider(pairs)
+        return _with_other_provider(_with_strong_fallback(pairs))
     if role == "synthesis":
         pairs = [(settings.CONVERSATION_SYNTHESIS_PROVIDER, settings.CONVERSATION_SYNTHESIS_MODEL)]
         fallback = (
@@ -71,7 +73,7 @@ def conversation_route_spec(capability) -> list[tuple[str, str]]:
         )
         if fallback[0] and fallback[1] and fallback not in pairs:
             pairs.append(fallback)
-        return _with_other_provider(pairs)
+        return _with_other_provider(_with_strong_fallback(pairs))
     if role == "validation":
         preferred = (
             settings.CONVERSATION_VALIDATION_FALLBACK_PROVIDER,
@@ -86,15 +88,29 @@ def conversation_route_spec(capability) -> list[tuple[str, str]]:
             pairs.append(preferred)
         if existing[0] and existing[1] and existing not in pairs:
             pairs.append(existing)
-        return pairs or [existing]
+        return _with_strong_fallback(pairs or [existing])
     if role == "validation_fallback":
-        return [
-            (
-                settings.CONVERSATION_VALIDATION_FALLBACK_PROVIDER,
-                settings.CONVERSATION_VALIDATION_FALLBACK_MODEL,
-            )
-        ]
-    return _with_other_provider([(settings.CONVERSATION_SEMANTIC_PROVIDER, settings.CONVERSATION_SEMANTIC_MODEL)])
+        return _with_strong_fallback(
+            [
+                (
+                    settings.CONVERSATION_VALIDATION_FALLBACK_PROVIDER,
+                    settings.CONVERSATION_VALIDATION_FALLBACK_MODEL,
+                )
+            ]
+        )
+    return _with_other_provider(
+        _with_strong_fallback([(settings.CONVERSATION_SEMANTIC_PROVIDER, settings.CONVERSATION_SEMANTIC_MODEL)])
+    )
+
+
+def _with_strong_fallback(pairs: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Put Krutrim gpt-oss-120b behind the primary so one refusal does not end the meeting."""
+    provider, model = _STRONG_MEETING_FALLBACK
+    if not provider or not model or (provider, model) in pairs:
+        return pairs
+    if not pairs:
+        return [(provider, model)]
+    return [pairs[0], (provider, model), *pairs[1:]]
 
 
 def _with_other_provider(pairs: list[tuple[str, str]]) -> list[tuple[str, str]]:

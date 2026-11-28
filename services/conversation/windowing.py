@@ -51,7 +51,16 @@ def semantic_window_text(chunks: list[TranscriptChunkDocument]) -> str:
 
 
 def chunk_duration_ms(chunk: TranscriptChunkDocument) -> int:
-    return max(0, int(chunk.endTimeMs or 0))
+    """Length of this chunk, not its position in the meeting.
+
+    The bot stores cumulative offsets (chunk 2 ends at 90s and lasts 45s).
+    Using the end timestamp makes later chunks look like the whole meeting
+    and splits one recording into extra model calls.
+    """
+    end = max(0, int(chunk.endTimeMs or 0))
+    if chunk.startTimeMs is None:
+        return end
+    return max(0, end - max(0, int(chunk.startTimeMs)))
 
 
 def build_ready_windows(

@@ -36,6 +36,7 @@ from services.conversation.meeting_pipeline import meeting_pipeline_enabled, run
 from services.conversation.meeting_pipeline.pipeline import to_window_result as meeting_to_window_result
 from services.llm.async_runtime import is_async_lifecycle_error
 from services.conversation.workflow_state import ConversationGraphState
+from services.llm.errors import provider_pressure
 from services.llm.router import LLMCapability, LLMRouter, get_llm_router
 from services.queue.job_lease import StaleOwnershipError, mark_current_job_completed, require_active_lease
 from services.email.activity import enqueue_activity_email
@@ -273,7 +274,20 @@ class ConversationProcessingWorkflow:
                 await self.repository.mark_extraction_run_failed(run.id, error)
             latest = await self.repository.get_conversation(conversation_id)
             if latest and latest.status != ConversationStatus.COMPLETED:
-                await self.repository.transition(conversation_id, ConversationStatus.FAILED)
+                # A full model refuses the call. Keep the meeting queued so the notes can still save.
+                # Marking it failed here is what left the card stuck after a 429.
+                target = (
+                    ConversationStatus.RETRY_PENDING
+                    if provider_pressure(error)
+                    else ConversationStatus.FAILED
+                )
+                try:
+                    await self.repository.transition(conversation_id, target)
+                except Exception as transition_error:
+                    print(
+                        "Processing status update failed:",
+                        {"conversationId": conversation_id, "error": str(transition_error)[:300]},
+                    )
             raise
 
     async def _parallel_section_extraction(self, state: ConversationGraphState, context: dict) -> list:

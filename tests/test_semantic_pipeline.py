@@ -103,6 +103,21 @@ def test_thirty_and_fifty_nine_minute_sessions_stay_raw(monkeypatch):
     assert stopped[0].window.isFinalPartial is True
 
 
+def test_bot_chunk_offsets_stay_one_meeting_instead_of_extra_model_calls(monkeypatch):
+    monkeypatch.setattr("services.conversation.budget.settings.SEMANTIC_WINDOW_MAX_USEFUL_MINUTES", 60)
+    monkeypatch.setattr("services.conversation.budget.settings.INCREMENTAL_WINDOW_MAX_DURATION_MS", 60 * 60 * 1000)
+    monkeypatch.setattr("services.conversation.budget.settings.SEMANTIC_WINDOW_MAX_TRANSCRIPT_TOKENS", 50000)
+    monkeypatch.setattr("services.conversation.budget.settings.INCREMENTAL_WINDOW_TARGET_TOKENS", 50000)
+    conversation = _conversation()
+    chunks = []
+    for index in range(13):
+        start = index * 45_000
+        chunk = _chunk(index, "Ship the notes page after this meeting.", duration_ms=start + 45_000)
+        chunk.startTimeMs = start
+        chunks.append(chunk)
+    assert build_ready_windows(conversation, chunks, start_index=0, force_final=False) == []
+
+
 def test_useful_hour_closes_a_semantic_checkpoint_window(monkeypatch):
     monkeypatch.setattr("services.conversation.budget.settings.SEMANTIC_WINDOW_MAX_USEFUL_MINUTES", 60)
     monkeypatch.setattr("services.conversation.budget.settings.INCREMENTAL_WINDOW_MAX_DURATION_MS", 60 * 60 * 1000)
@@ -816,8 +831,8 @@ def test_configured_cost_optimized_primary_is_not_xai_grok():
         }
     )
     candidates = router._cost_optimized_candidates(LLMCapability.SEMANTIC_EXTRACTION)
-    assert [item.provider.name for item in candidates] == ["mistral", "krutrim"]
-    assert [item.model for item in candidates] == ["zai-glm-5-3-flash", "gemma-4-31b-it"]
+    assert [item.provider.name for item in candidates] == ["mistral", "krutrim", "krutrim"]
+    assert [item.model for item in candidates] == ["zai-glm-5-3-flash", "gpt-oss-120b", "gemma-4-31b-it"]
     assert all(item.provider.name not in CONVERSATION_INTELLIGENCE_FREE_PROVIDERS for item in candidates)
     assert all(item.provider.name != "xai" for item in candidates)
     assert "xai" not in router.providers

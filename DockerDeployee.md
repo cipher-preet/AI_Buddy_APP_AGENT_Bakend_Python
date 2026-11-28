@@ -99,3 +99,29 @@ The old Cloud Run worker deployment is removed from the local deployment script.
 docker load -i buddy-app.tar
 docker compose -f docker-compose.aws.yml --env-file .env.aws up -d --no-build
 docker compose -f docker-compose.aws.yml --env-file .env.aws logs -f --tail=80 buddy-worker
+
+
+docker compose -f docker-compose.aws.yml --env-file .env.aws up -d --no-build --force-recreate buddy-worker (for forcely recreate.)
+
+
+
+
+
+
+
+
+The tar has to be built from this code first, on your PC, from D:\AI_Personal_Buddy\AI_Orchestration:
+
+
+docker build -t buddy-app:latest .
+docker save buddy-app:latest -o buddy-app.tar
+
+### final commands 
+cd /d D:\AI_Personal_Buddy\AI_Orchestration
+docker build -t buddy-app:latest .
+docker save buddy-app:latest -o buddy-app.tar
+
+
+cd ~/buddy
+docker load -i buddy-app.tar
+docker compose -f docker-compose.aws.yml --env-file .env.aws up -d --no-build --force-recreate buddy-worker

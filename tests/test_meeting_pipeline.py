@@ -957,6 +957,100 @@ def test_useful_window_with_zero_candidates_is_counted():
     assert result.observability["usefulWindowsWithZeroCandidates"] == 1
     assert result.observability["emptyCandidateWindowRate"] == 1
     assert result.observability["extractor_candidate_count_per_window"] == [0]
+    assert result.notes == []
+    assert result.summary == ""
+
+
+def test_spoken_meeting_keeps_notes_and_summary_when_models_return_nothing():
+    chunks = [
+        _chunk(
+            1,
+            "The staircase design needs a new calculation before Friday and the plastic parts should be restored with the spray we discussed.",
+        ),
+        _chunk(
+            2,
+            "We also agreed to send the revised drawing to the client after the measurement check is finished today.",
+        ),
+        _chunk(
+            3,
+            "The landing width stays the same and the handrail height follows the earlier site note from last week.",
+        ),
+    ]
+    result = asyncio.run(
+        run_meeting_pipeline(
+            chunks,
+            "conv",
+            "user_1",
+            "space_1",
+            router=SimpleNamespace(),
+            extractor=ScriptedExtractor(),
+            consolidator=ScriptedConsolidator([]),
+            verifier=ScriptedVerifier(),
+        )
+    )
+    assert result.notes
+    assert result.summary
+    assert result.diagnostics["finalSynthesisVerdict"] == "PUBLISH"
+    assert result.diagnostics["qualityAcceptedNoteCount"] == len(result.notes)
+    assert all(note.evidence for note in result.notes)
+
+
+def test_empty_useful_window_asks_gpt_oss_before_saving_nothing():
+    from services.llm.fallback import FallbackLLMProvider, LLMRouteCandidate
+
+    class _Primary:
+        name = "mistral"
+        configured = True
+
+        async def generate_structured(self, request, schema):
+            return schema(candidates=[])
+
+    class _Strong:
+        name = "krutrim"
+        configured = True
+        calls = 0
+
+        async def generate_structured(self, request, schema):
+            self.calls += 1
+            return schema(
+                candidates=[
+                    {
+                        "kind": "FACT",
+                        "meaning": "The API ships on Friday",
+                        "evidenceSequences": [1],
+                    }
+                ]
+            )
+
+    primary = _Primary()
+    strong = _Strong()
+    chain = [
+        LLMRouteCandidate(provider=primary, model="zai-glm-5-3-flash"),
+        LLMRouteCandidate(provider=strong, model="gpt-oss-120b"),
+    ]
+
+    class _Router:
+        def route(self, capability):
+            return FallbackLLMProvider("mistral", chain), "zai-glm-5-3-flash"
+
+        def _cost_optimized_candidates(self, capability):
+            return chain
+
+    window = ExtractionWindow(
+        window_id="w0",
+        window_index=0,
+        sequence_start=1,
+        sequence_end=1,
+        sequence_ids=[1],
+        owned_sequence_ids=[1],
+        text="[1] The API ships on Friday after the review.",
+        token_count=80,
+    )
+    candidates = asyncio.run(
+        MeetingCandidateExtractor(_Router()).extract(window, conversation_id="conv")
+    )
+    assert strong.calls == 1
+    assert [item.meaning for item in candidates] == ["The API ships on Friday"]
 
 
 def test_extractor_strips_neighbor_and_unknown_sequence_ids():

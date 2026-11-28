@@ -120,11 +120,15 @@ def test_semantic_extraction_selects_mistral_glm_flash_with_gemma_fallback():
         names = _candidate_names(router, capability)
         models = _candidate_models(router, capability)
         provider, model = router.route(capability)
-        assert names == ["mistral", "krutrim"]
-        assert models == ["zai-glm-5-3-flash", "gemma-4-31b-it"]
+        assert names == ["mistral", "krutrim", "krutrim"]
+        assert models == ["zai-glm-5-3-flash", "gpt-oss-120b", "gemma-4-31b-it"]
         assert getattr(provider, "name", None) == "mistral"
         assert model == "zai-glm-5-3-flash"
-    expected = [("mistral", "zai-glm-5-3-flash"), ("krutrim", "gemma-4-31b-it")]
+    expected = [
+        ("mistral", "zai-glm-5-3-flash"),
+        ("krutrim", "gpt-oss-120b"),
+        ("krutrim", "gemma-4-31b-it"),
+    ]
     assert conversation_route_spec(LLMCapability.SIMPLE_SUMMARY) == expected
     assert conversation_route_spec(LLMCapability.SEMANTIC_EXTRACTION) == expected
 
@@ -170,9 +174,13 @@ def test_hard_validation_fallback_selects_krutrim_gpt_oss_120b():
     fallback = router._cost_optimized_candidates(LLMCapability.FALLBACK)
     assert [(item.provider.name, item.model) for item in validation] == [
         ("krutrim", "gemma-4-31b-it"),
+        ("krutrim", "gpt-oss-120b"),
         ("mistral", "ministral-14b-latest"),
     ]
-    assert [(item.provider.name, item.model) for item in fallback] == [("krutrim", "gemma-4-31b-it")]
+    assert [(item.provider.name, item.model) for item in fallback] == [
+        ("krutrim", "gemma-4-31b-it"),
+        ("krutrim", "gpt-oss-120b"),
+    ]
     provider, model = router.route(LLMCapability.FALLBACK)
     assert getattr(provider, "name", None) == "krutrim"
     assert model == "gemma-4-31b-it"
@@ -354,12 +362,12 @@ def test_unconfigured_krutrim_does_not_fall_back_to_free_models():
 def test_conversation_intelligence_order_includes_gemini():
     router = _ci_router()
     expected = {
-        LLMCapability.HIGH_ACCURACY_REASONING: ["mistral", "krutrim"],
-        LLMCapability.SEMANTIC_EXTRACTION: ["mistral", "krutrim"],
-        LLMCapability.SIMPLE_SUMMARY: ["mistral", "krutrim"],
+        LLMCapability.HIGH_ACCURACY_REASONING: ["mistral", "krutrim", "krutrim"],
+        LLMCapability.SEMANTIC_EXTRACTION: ["mistral", "krutrim", "krutrim"],
+        LLMCapability.SIMPLE_SUMMARY: ["mistral", "krutrim", "krutrim"],
         LLMCapability.FINAL_SYNTHESIS: ["krutrim", "krutrim", "mistral"],
-        LLMCapability.VALIDATION: ["krutrim", "mistral"],
-        LLMCapability.FALLBACK: ["krutrim"],
+        LLMCapability.VALIDATION: ["krutrim", "krutrim", "mistral"],
+        LLMCapability.FALLBACK: ["krutrim", "krutrim"],
     }
     for capability, names in expected.items():
         assert _candidate_names(router, capability) == names
