@@ -37,6 +37,7 @@ ALLOWED_EVENT_TYPES = {
     "meeting.video.chunk.ready",
     "meeting.video.merge.requested",
     "email.activity.ready",
+    "mobile.call.recording.ready",
 }
 
 
@@ -152,6 +153,7 @@ def _stream_for_event(payload: dict[str, Any], event: EventEnvelope) -> str:
             settings.REDIS_MEETING_MERGE_STREAM,
             settings.REDIS_MINDMAP_STREAM,
             settings.REDIS_EMAIL_STREAM,
+            settings.REDIS_MOBILE_CALL_STREAM,
         }
         if explicit not in allowed_streams:
             raise ValueError("targetStream is not allowed")
@@ -182,6 +184,8 @@ def _stream_for_event(payload: dict[str, Any], event: EventEnvelope) -> str:
         return settings.REDIS_MINDMAP_STREAM
     if event.eventType == "email.activity.ready":
         return settings.REDIS_EMAIL_STREAM
+    if event.eventType == "mobile.call.recording.ready":
+        return settings.REDIS_MOBILE_CALL_STREAM
     raise ValueError("unsupported event type")
 
 

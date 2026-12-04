@@ -287,6 +287,18 @@ class Settings(BaseSettings):
     SCHEDULE_EXTRACTION_AI_CALLING: bool = True
     SCHEDULE_EXTRACTION_MEETING_REMIND_BEFORE_MINUTES: int = Field(default=15, ge=0, le=1440)
     SCHEDULE_EXTRACTION_DEADLINE_REMIND_BEFORE_MINUTES: int = Field(default=60, ge=0, le=1440)
+    # One phone-call WAV. Own stream so this worker can move to another machine.
+    MOBILE_CALL_WORKER_ENABLED: bool = True
+    REDIS_MOBILE_CALL_STREAM: str = "buddy:mobile-call:recordings"
+    REDIS_MOBILE_CALL_GROUP: str = "mobile-call-workers"
+    MOBILE_CALL_CONCURRENCY: int = Field(default=2, ge=1, le=32)
+    MOBILE_CALL_MAX_RETRIES: int = Field(default=3, ge=1, le=10)
+    MOBILE_CALL_MAX_WHOLE_SECONDS: int = Field(default=600, ge=60, le=3600)
+    MOBILE_CALL_MAX_WHOLE_BYTES: int = Field(default=20 * 1024 * 1024, ge=1024, le=100 * 1024 * 1024)
+    MOBILE_CALL_SEGMENT_SECONDS: int = Field(default=600, ge=60, le=3600)
+    MOBILE_CALL_SEGMENT_OVERLAP_SECONDS: int = Field(default=2, ge=0, le=30)
+    MOBILE_CALL_TEXT_TOKEN_BUDGET: int = Field(default=8000, ge=500, le=60000)
+    MOBILE_CALL_MIN_AUDIO_SECONDS: float = Field(default=2, ge=0, le=60)
     REMINDER_PAYLOAD_TTL_SECONDS: int = Field(default=14 * 24 * 60 * 60, ge=60)
     DAILY_BRIEFING_ALLOW_FORCE_GENERATE: bool = True
     # Each forced run is a paid LLM call; READY briefings are never regenerated.
