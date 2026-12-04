@@ -23,6 +23,7 @@ from services.chat.models import MAX_CHAT_MESSAGES
 from services.chat.node_client import NodeApiError
 from services.chat.planner import ChatQueryPlan, plan_chat_query
 from services.chat.repository import ChatRepository, to_mongo_id
+from services.conversation.repository import mongo_id_candidates
 from services.chat.text_utils import match_option, strip_tool_call_markup
 from services.chat.writes import ChatWriteStore
 from services.daily_briefing.timezones import DEFAULT_TIMEZONE, date_key_for
@@ -135,6 +136,37 @@ class MeetingChatService:
             "meetingId": meeting_id,
             "createdItems": turn.get("created_items") or [],
         }
+
+    async def answer_shared(
+        self,
+        meeting_id: str,
+        question: str,
+        history: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Answer a shared-link question. Reads the meeting as its owner and writes nothing."""
+        meeting_id = meeting_id.strip()
+        question = question.strip()
+        if not meeting_id:
+            raise ValueError("meetingId is required")
+        if not question:
+            raise ValueError("question is required")
+        if HumanMessage is None or AIMessage is None:
+            raise RuntimeError("langchain-core is required for chat message history")
+
+        session = await self.repository.db.meeting_sessions.find_one(
+            {"_id": {"$in": mongo_id_candidates(meeting_id)}},
+            {"userId": 1},
+        )
+        owner_id = str((session or {}).get("userId") or "").strip()
+        if not owner_id:
+            raise ValueError("Meeting not found")
+
+        context = await self.loader.load(owner_id, meeting_id)
+        turns = _shared_history(history or [])
+        corpus = await self.index.ensure_corpus(context)
+        retrieval = await self.retriever.retrieve(context.meeting_id, context.user_id, corpus, [question])
+        answer = await self._answer(context, question, question, turns, retrieval)
+        return {"answer": answer, "meetingId": meeting_id}
 
     async def _run_turn(
         self,
@@ -614,6 +646,20 @@ def _transcript_block(context: MeetingContext, retrieval: MeetingRetrieval) -> s
         blocks.append(chunk.text)
         previous_index = chunk.index
     return "\n".join(blocks)
+
+
+def _shared_history(history: list[dict[str, Any]]) -> list[BaseMessage]:
+    messages: list[BaseMessage] = []
+    for item in history[-8:]:
+        role = str(item.get("role") or "").strip().lower()
+        text = str(item.get("text") or item.get("content") or "").strip()[:4000]
+        if not text:
+            continue
+        if role in {"assistant", "ai"}:
+            messages.append(AIMessage(content=text))
+        elif role in {"user", "human"}:
+            messages.append(HumanMessage(content=text))
+    return messages
 
 
 def _history_messages(history: list[BaseMessage]) -> list[LLMMessage]:
