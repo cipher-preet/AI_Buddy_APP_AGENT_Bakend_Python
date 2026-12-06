@@ -26,7 +26,7 @@ python -m apps.api_gateway.workers.main
 ```
 
 # this is the bot worker 
-python -m apps.api_gateway.workers.meeting_bot_worker
+python -m apps.api_gateway.workers.mobile_call_worker
 
 ## Conversation API
 
