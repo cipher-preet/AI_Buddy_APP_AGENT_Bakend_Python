@@ -260,9 +260,11 @@ class MeetingBotWorker:
             "bot_name": "KukuNotes Recorder",
             "metadata": {"kukunotes_run": str(run["_id"])},
             "recording_config": {
-                "video_mixed_layout": "gallery_view",
+                # One subject fills the frame. While someone shares or presents,
+                # cameras are hidden so that screen is the whole recording.
+                "video_mixed_layout": "speaker_view",
                 "video_mixed_mp4": {},
-                "video_mixed_participant_video_when_screenshare": "overlap",
+                "video_mixed_participant_video_when_screenshare": "hide",
             },
             "chat": {"on_bot_join": {"send_to": "everyone", "message": "KukuNotes is recording this meeting for a transcript and notes."}},
             "automatic_leave": {
