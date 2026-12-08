@@ -70,10 +70,20 @@ class MeetingContextLoader:
         owner_doc = session or conversation
         if not owner_doc:
             raise ValueError("Meeting not found")
+        link_guest = False
         if not same_mongo_id(owner_doc.get("userId"), user_id):
-            raise PermissionError("Meeting does not belong to this user")
+            granted = await self.db.meeting_link_opens.find_one(
+                {
+                    "userId": {"$in": mongo_id_candidates(user_id)},
+                    "meetingSessionId": {"$in": ids},
+                },
+                {"_id": 1},
+            )
+            if not granted:
+                raise PermissionError("Meeting does not belong to this user")
+            link_guest = True
 
-        space_id = (session or {}).get("spaceId") or (conversation or {}).get("spaceId")
+        space_id = None if link_guest else (session or {}).get("spaceId") or (conversation or {}).get("spaceId")
         started_at = (session or {}).get("startedAt") or (conversation or {}).get("createdAt")
         context = MeetingContext(
             meeting_id=str(meeting_id),

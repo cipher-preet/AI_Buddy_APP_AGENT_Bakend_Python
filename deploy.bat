@@ -61,13 +61,13 @@ if not exist "%API_ENV_FILE%" (
     exit /b 1
 )
 
-findstr /R /I /C:"^[ ]*PORT[ ]*=" "%API_ENV_FILE%" >nul 2>&1
+findstr /R /I /C:"^[ ]*PORT[ ]*=" /C:"^[ ]*PORT[ ]*:" "%API_ENV_FILE%" >nul 2>&1
 if not errorlevel 1 (
     echo ERROR: Remove PORT from %API_ENV_FILE%. Cloud Run provides it.
     exit /b 1
 )
 
-findstr /R /I /C:"^[ ]*SERVICE_ROLE[ ]*=[ ]*worker" "%API_ENV_FILE%" >nul 2>&1
+findstr /R /I /C:"^[ ]*SERVICE_ROLE[ ]*[=:].*worker" "%API_ENV_FILE%" >nul 2>&1
 if not errorlevel 1 (
     echo ERROR: %API_ENV_FILE% must deploy SERVICE_ROLE=api.
     exit /b 1
@@ -118,12 +118,28 @@ if errorlevel 1 (
     exit /b 1
 )
 
+REM gcloud parses a path ending in .env with python-dotenv (KEY=value only).
+REM cloud-run-api.env is YAML (KEY: 'value'). A .yaml copy selects the YAML parser.
+set "GCLOUD_ENV_FILE=%API_ENV_FILE%"
+set "DELETE_GCLOUD_ENV_FILE=0"
+findstr /R /C:"^[A-Za-z_][A-Za-z0-9_]*[ ]*:" "%API_ENV_FILE%" >nul 2>&1
+if not errorlevel 1 (
+    set "GCLOUD_ENV_FILE=%TEMP%\buddy-cloud-run-api-%VERSION%.yaml"
+    set "DELETE_GCLOUD_ENV_FILE=1"
+    copy /Y "%API_ENV_FILE%" "%TEMP%\buddy-cloud-run-api-%VERSION%.yaml" >nul
+    if errorlevel 1 (
+        echo ERROR: Could not prepare %API_ENV_FILE% for gcloud.
+        exit /b 1
+    )
+    echo %API_ENV_FILE% is YAML. Passing it to gcloud as a .yaml file.
+)
+
 echo [7/7] Deploying Cloud Run API...
 call gcloud run deploy "%API_SERVICE%" ^
   --image "%IMAGE_URI%" ^
   --region "%REGION%" ^
   --service-account "%API_SERVICE_ACCOUNT%" ^
-  --env-vars-file "%API_ENV_FILE%" ^
+  --env-vars-file "!GCLOUD_ENV_FILE!" ^
   --allow-unauthenticated ^
   --port 8080 ^
   --memory 1Gi ^
@@ -136,9 +152,12 @@ call gcloud run deploy "%API_SERVICE%" ^
 
 if errorlevel 1 (
     echo ERROR: API deployment failed.
+    if "!DELETE_GCLOUD_ENV_FILE!"=="1" del /f /q "!GCLOUD_ENV_FILE!" >nul 2>&1
     call gcloud run services logs read "%API_SERVICE%" --region "%REGION%" --limit 50
     exit /b 1
 )
+
+if "!DELETE_GCLOUD_ENV_FILE!"=="1" del /f /q "!GCLOUD_ENV_FILE!" >nul 2>&1
 
 for /f "usebackq delims=" %%A in (`gcloud run services describe "%API_SERVICE%" --region "%REGION%" --format^="value(status.url)"`) do set "API_URL=%%A"
 

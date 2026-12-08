@@ -17,7 +17,7 @@ The script:
 2. Pushes it to Artifact Registry.
 3. Deploys only `apps.api_gateway.main:app` to Cloud Run.
 
-Cloud Run uses `cloud-run-api.env`. Set production secrets through a secure runtime mechanism before deployment.
+Cloud Run uses `cloud-run-api.env`. Keep that file as YAML (`KEY: 'value'`). `deploy.bat` copies it to a `.yaml` path before `gcloud run deploy`, because a file whose name ends in `.env` is parsed as `KEY=value` and this YAML file is rejected. Set production secrets through a secure runtime mechanism before deployment.
 
 ## AWS Worker Stack
 

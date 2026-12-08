@@ -20,6 +20,7 @@ async def ask_chat_controller(
     chat_id: str | None = None,
     auth_token: str | None = None,
     meeting_id: str | None = None,
+    prior_turns: list[dict] | None = None,
 ):
     return {
         "success": True,
@@ -31,6 +32,7 @@ async def ask_chat_controller(
             question=question,
             auth_token=auth_token,
             meeting_id=meeting_id,
+            prior_turns=prior_turns,
         ),
     }
 

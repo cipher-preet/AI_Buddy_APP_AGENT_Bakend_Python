@@ -119,6 +119,7 @@ class ChatService:
         chat_id: str | None = None,
         auth_token: str | None = None,
         meeting_id: str | None = None,
+        prior_turns: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         user_id = user_id.strip()
         question = question.strip()
@@ -145,6 +146,7 @@ class ChatService:
                 space_ids=_normalize_request_space_ids(space_id, space_ids),
                 chat_id=chat_id,
                 auth_token=auth_token,
+                prior_turns=prior_turns,
             )
         resolved_space_ids = _normalize_request_space_ids(space_id, space_ids)
         space_id = resolved_space_ids[0] if resolved_space_ids else None

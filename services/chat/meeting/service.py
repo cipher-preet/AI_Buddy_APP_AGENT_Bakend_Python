@@ -28,10 +28,20 @@ from services.chat.text_utils import match_option, strip_tool_call_markup
 from services.chat.writes import ChatWriteStore
 from services.daily_briefing.timezones import DEFAULT_TIMEZONE, date_key_for
 from services.llm.models import LLMMessage, LLMRequest, StructuredLLMRequest
+from pymongo.errors import DuplicateKeyError
+
 from services.llm.router import LLMCapability, get_llm_router
 from services.observability.diagnostics import diag_log
 
 HISTORY_TURNS_FOR_PROMPT = 12
+_PUBLIC_GRANT_INDEX_READY = False
+_GUEST_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+
+class SharedChatSignInRequired(Exception):
+    """This guest already received the one free reply for the shared meeting."""
+
+
 MAX_DRAFT_ITEMS = 10
 PENDING_SPACE_ACTION = "meeting_select_space"
 
@@ -79,6 +89,7 @@ class MeetingChatService:
         space_ids: list[str] | None = None,
         chat_id: str | None = None,
         auth_token: str | None = None,
+        prior_turns: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         user_id = user_id.strip()
         meeting_id = meeting_id.strip()
@@ -110,6 +121,11 @@ class MeetingChatService:
         await self.repository.ensure_chat_history_indexes()
         history_store = self.repository.get_message_history(session.id, MAX_CHAT_MESSAGES)
         history = await history_store.aget_messages()
+        if prior_turns and not history and HumanMessage is not None:
+            seeded = _shared_history(prior_turns)
+            if seeded:
+                await history_store.aadd_messages(seeded)
+                history = seeded
 
         turn = await self._run_turn(
             context=context,
@@ -142,6 +158,7 @@ class MeetingChatService:
         meeting_id: str,
         question: str,
         history: list[dict[str, Any]] | None = None,
+        guest_id: str | None = None,
     ) -> dict[str, Any]:
         """Answer a shared-link question. Reads the meeting as its owner and writes nothing."""
         meeting_id = meeting_id.strip()
@@ -153,6 +170,7 @@ class MeetingChatService:
         if HumanMessage is None or AIMessage is None:
             raise RuntimeError("langchain-core is required for chat message history")
 
+        await _require_public_reply_available(self.repository.db, guest_id or "", meeting_id)
         session = await self.repository.db.meeting_sessions.find_one(
             {"_id": {"$in": mongo_id_candidates(meeting_id)}},
             {"userId": 1},
@@ -166,6 +184,8 @@ class MeetingChatService:
         corpus = await self.index.ensure_corpus(context)
         retrieval = await self.retriever.retrieve(context.meeting_id, context.user_id, corpus, [question])
         answer = await self._answer(context, question, question, turns, retrieval)
+        if str(answer or "").strip():
+            await _record_public_reply(self.repository.db, guest_id or "", meeting_id)
         return {"answer": answer, "meetingId": meeting_id}
 
     async def _run_turn(
@@ -646,6 +666,47 @@ def _transcript_block(context: MeetingContext, retrieval: MeetingRetrieval) -> s
         blocks.append(chunk.text)
         previous_index = chunk.index
     return "\n".join(blocks)
+
+
+async def _require_public_reply_available(db: Any, guest_id: str, meeting_id: str) -> None:
+    guest_id = guest_id.strip()
+    if not _GUEST_ID.fullmatch(guest_id):
+        raise ValueError("guestId is invalid")
+    await _ensure_public_grant_index(db)
+    existing = await db.public_meeting_chat_grants.find_one(
+        {"guestId": guest_id, "meetingId": meeting_id},
+        {"_id": 1},
+    )
+    if existing:
+        raise SharedChatSignInRequired()
+
+
+async def _record_public_reply(db: Any, guest_id: str, meeting_id: str) -> None:
+    try:
+        await db.public_meeting_chat_grants.insert_one(
+            {
+                "guestId": guest_id.strip(),
+                "meetingId": meeting_id,
+                "createdAt": datetime.utcnow(),
+            }
+        )
+    except DuplicateKeyError:
+        return
+
+
+async def _ensure_public_grant_index(db: Any) -> None:
+    global _PUBLIC_GRANT_INDEX_READY
+    if _PUBLIC_GRANT_INDEX_READY:
+        return
+    try:
+        await db.public_meeting_chat_grants.create_index(
+            [("guestId", 1), ("meetingId", 1)],
+            unique=True,
+            name="guest_meeting_unique",
+        )
+    except Exception:
+        diag_log("public_meeting_chat_index_failed")
+    _PUBLIC_GRANT_INDEX_READY = True
 
 
 def _shared_history(history: list[dict[str, Any]]) -> list[BaseMessage]:

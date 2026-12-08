@@ -16,6 +16,11 @@ from services.auth.space_access import AccessDenied
 router = APIRouter(dependencies=[Depends(require_user)])
 
 
+class PriorChatTurn(BaseModel):
+    role: str = ""
+    text: str = ""
+
+
 class AskChatRequest(BaseModel):
     userId: str
     question: str = Field(min_length=1)
@@ -24,6 +29,7 @@ class AskChatRequest(BaseModel):
     chatId: str | None = None
     authToken: str | None = None
     meetingId: str | None = None
+    priorTurns: list[PriorChatTurn] = Field(default_factory=list, max_length=4)
 
 
 class CreateChatSessionRequest(BaseModel):
@@ -57,6 +63,7 @@ async def ask_chat(
             question=request.question,
             auth_token=auth_token,
             meeting_id=request.meetingId,
+            prior_turns=[turn.model_dump() for turn in request.priorTurns] or None,
         )
     )
 

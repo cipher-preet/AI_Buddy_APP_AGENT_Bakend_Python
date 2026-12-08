@@ -1,6 +1,7 @@
 import asyncio
 import signal
 
+from apps.api_gateway.config.setting import settings
 from services.queue.redis_queue import test_redis_connection
 from apps.api_gateway.workers.speech_worker import start_speech_consumer
 from apps.api_gateway.workers.vector_worker import start_vector_consumer
@@ -154,7 +155,11 @@ async def main():
     install_windows_socket_exception_filter()
     await test_redis_connection()
     await ensure_mindmap_redis()
-    await ensure_goal_redis()
+    goals_enabled = bool((settings.GOAL_REDIS_URL or "").strip())
+    if goals_enabled:
+        await ensure_goal_redis()
+    else:
+        print("Goal worker disabled", flush=True)
     await ensure_mongo_indexes()
     print("Conversation workers starting...")
     log_llm_provider_status("conversation-worker-startup")
@@ -173,7 +178,7 @@ async def main():
     meeting_merge_consumer = build_meeting_merge_consumer()
     schedule_extraction_consumer = build_schedule_extraction_consumer()
     mobile_call_consumer = build_mobile_call_consumer()
-    goal_consumers = build_goal_consumers()
+    goal_consumers = build_goal_consumers() if goals_enabled else []
     stream_consumers = [
         consumer
         for consumer in (
@@ -215,7 +220,11 @@ async def main():
         _staggered("meeting-bot", run_meeting_bot_worker, 1.5),
         _staggered("inactivity-scanner", run_inactivity_scanner, 1.0),
         _staggered("retry-relay", run_retry_relay, 1.2),
-        _staggered("goal-scheduler", run_goal_scheduler, 2.2),
+        *(
+            [_staggered("goal-scheduler", run_goal_scheduler, 2.2)]
+            if goals_enabled
+            else []
+        ),
         _staggered("worker-health", run_worker_heartbeat, 2.5),
         _staggered("event-loop-lag", run_event_loop_lag_monitor, 2.5),
         _staggered("redis-queue-health", run_redis_queue_health, 3.0),

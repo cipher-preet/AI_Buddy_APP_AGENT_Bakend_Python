@@ -164,11 +164,14 @@ async def maintain_goal_redis(redis) -> dict[str, int]:
 
 
 async def run_redis_maintenance_once() -> None:
-    from services.goals.redis_client import get_goal_redis_client
     from services.queue.redis_queue import get_conversation_redis_client
 
     conversation = await maintain_conversation_redis(get_conversation_redis_client())
-    goals = await maintain_goal_redis(get_goal_redis_client())
+    goals = {"reaped": 0, "trimmed": 0}
+    if (settings.GOAL_REDIS_URL or "").strip():
+        from services.goals.redis_client import get_goal_redis_client
+
+        goals = await maintain_goal_redis(get_goal_redis_client())
     if conversation["reaped"] or conversation["trimmed"] or goals["reaped"] or goals["trimmed"]:
         print(
             "Redis maintenance:",
