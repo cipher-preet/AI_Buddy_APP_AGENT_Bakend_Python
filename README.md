@@ -48,7 +48,7 @@ Mobile app
   -> Cloud Run API: request upload URL
   -> S3: upload audio bytes directly
   -> Cloud Run API: register uploaded object metadata
-  -> AWS Queue API: authenticated small event
+  -> AWS Queue API: authenticated small event   
   -> Redis Streams: XADD
   -> AWS worker: download from S3, transcribe, persist, finalize, process
 ```
