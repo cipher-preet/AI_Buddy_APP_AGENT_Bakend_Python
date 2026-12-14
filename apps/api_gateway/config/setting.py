@@ -123,11 +123,11 @@ class Settings(BaseSettings):
     CHAT_WRITE_REASONING_EFFORT: str = "low"
     # Voice reminder turns need a fast, non-reasoning model (256-token budget).
     REMINDER_EXTRACTION_MODEL: str = "gemma-4-31b-it"
-    CONVERSATION_SYNTHESIS_PROVIDER: str = "krutrim"
-    CONVERSATION_SYNTHESIS_MODEL: str = "gpt-oss-120b"
+    CONVERSATION_SYNTHESIS_PROVIDER: str = "mistral"
+    CONVERSATION_SYNTHESIS_MODEL: str = "zai-glm-5-3-flash"
     CONVERSATION_SYNTHESIS_FALLBACK_PROVIDER: str = "krutrim"
     CONVERSATION_SYNTHESIS_FALLBACK_MODEL: str = "gemma-4-31b-it"
-    # VALIDATION capability prefers gpt-oss-120b (FALLBACK_* below), then this pair.
+    # Verify and repair meeting artifacts on Mistral before trying Krutrim.
     CONVERSATION_VALIDATION_PROVIDER: str = "mistral"
     CONVERSATION_VALIDATION_MODEL: str = "ministral-14b-latest"
     CONVERSATION_VALIDATION_FALLBACK_PROVIDER: str = "krutrim"

@@ -22,6 +22,7 @@ from apps.api_gateway.workers.meeting_extension_worker import (
 from apps.api_gateway.workers.meeting_bot_worker import run_meeting_bot_worker
 from apps.api_gateway.workers.schedule_extraction_worker import build_schedule_extraction_consumer
 from apps.api_gateway.workers.mobile_call_worker import build_mobile_call_consumer
+from apps.api_gateway.workers.slack_delivery_worker import run_slack_delivery_worker
 from apps.api_gateway.workers.mindmap_worker import build_mindmap_consumer, ensure_mindmap_redis
 from apps.api_gateway.workers.document_worker import build_document_consumer
 from apps.api_gateway.workers.goal_worker import build_goal_consumers, run_goal_scheduler
@@ -218,6 +219,7 @@ async def main():
             for index, consumer in enumerate(stream_runners)
         ),
         _staggered("meeting-bot", run_meeting_bot_worker, 1.5),
+        _staggered("slack-delivery", run_slack_delivery_worker, 5.0),
         _staggered("inactivity-scanner", run_inactivity_scanner, 1.0),
         _staggered("retry-relay", run_retry_relay, 1.2),
         *(
