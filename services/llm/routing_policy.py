@@ -34,7 +34,7 @@ _STRONG_MEETING_FALLBACK = ("krutrim", "gpt-oss-120b")
 
 
 def conversation_intelligence_provider_order() -> tuple[str, ...]:
-    return CHAT_PROVIDER_ORDER
+    return ("mistral", "krutrim")
 
 
 def uses_conversation_intelligence_policy(capability) -> bool:
@@ -54,82 +54,26 @@ def conversation_role_for(capability) -> str:
 
 
 def conversation_route_spec(capability) -> list[tuple[str, str]]:
-    """Role-specific (provider, model) pairs. Not a generic free-model chain."""
+    """Keep each conversation role on Mistral with a Krutrim fallback."""
     role = conversation_role_for(capability)
-    if role == "semantic":
-        pairs = [(settings.CONVERSATION_SEMANTIC_PROVIDER, settings.CONVERSATION_SEMANTIC_MODEL)]
-        fallback = (
-            settings.CONVERSATION_SEMANTIC_FALLBACK_PROVIDER,
-            settings.CONVERSATION_SEMANTIC_FALLBACK_MODEL,
-        )
-        if fallback[0] and fallback[1] and fallback not in pairs:
-            pairs.append(fallback)
-        return _with_other_provider(_with_strong_fallback(pairs))
-    if role == "synthesis":
-        pairs = [(settings.CONVERSATION_SYNTHESIS_PROVIDER, settings.CONVERSATION_SYNTHESIS_MODEL)]
-        fallback = (
-            settings.CONVERSATION_SYNTHESIS_FALLBACK_PROVIDER,
-            settings.CONVERSATION_SYNTHESIS_FALLBACK_MODEL,
-        )
-        if fallback[0] and fallback[1] and fallback not in pairs:
-            pairs.append(fallback)
-        return _with_other_provider(_with_strong_fallback(pairs))
-    if role == "validation":
-        preferred = (
-            settings.CONVERSATION_VALIDATION_FALLBACK_PROVIDER,
-            settings.CONVERSATION_VALIDATION_FALLBACK_MODEL,
-        )
-        existing = (
-            settings.CONVERSATION_VALIDATION_PROVIDER,
-            settings.CONVERSATION_VALIDATION_MODEL,
-        )
-        pairs: list[tuple[str, str]] = []
-        if preferred[0] and preferred[1]:
-            pairs.append(preferred)
-        if existing[0] and existing[1] and existing not in pairs:
-            pairs.append(existing)
-        return _with_strong_fallback(pairs or [existing])
+    prefix = f"CONVERSATION_{'VALIDATION' if role == 'validation_fallback' else role.upper()}"
+    provider = getattr(settings, f"{prefix}_PROVIDER")
+    model = getattr(settings, f"{prefix}_MODEL")
+    if provider.strip().lower() != "mistral" or not model.strip():
+        # Old deployment files can still contain a Krutrim primary for this role.
+        model = (
+            settings.CONVERSATION_SEMANTIC_MODEL
+            if settings.CONVERSATION_SEMANTIC_PROVIDER.strip().lower() == "mistral"
+            else ""
+        ) or settings.CHAT_MISTRAL_MODEL or settings.MISTRAL_CHEAP_MODEL
+    fallback_provider = getattr(settings, f"{prefix}_FALLBACK_PROVIDER")
+    fallback_model = getattr(settings, f"{prefix}_FALLBACK_MODEL")
+    fallback = [_STRONG_MEETING_FALLBACK]
+    if fallback_provider.strip().lower() == "krutrim" and fallback_model.strip():
+        fallback.append(("krutrim", fallback_model))
     if role == "validation_fallback":
-        return _with_strong_fallback(
-            [
-                (
-                    settings.CONVERSATION_VALIDATION_FALLBACK_PROVIDER,
-                    settings.CONVERSATION_VALIDATION_FALLBACK_MODEL,
-                )
-            ]
-        )
-    return _with_other_provider(
-        _with_strong_fallback([(settings.CONVERSATION_SEMANTIC_PROVIDER, settings.CONVERSATION_SEMANTIC_MODEL)])
-    )
-
-
-def _with_strong_fallback(pairs: list[tuple[str, str]]) -> list[tuple[str, str]]:
-    """Put Krutrim gpt-oss-120b behind the primary so one refusal does not end the meeting."""
-    provider, model = _STRONG_MEETING_FALLBACK
-    if not provider or not model or (provider, model) in pairs:
-        return pairs
-    if not pairs:
-        return [(provider, model)]
-    return [pairs[0], (provider, model), *pairs[1:]]
-
-
-def _with_other_provider(pairs: list[tuple[str, str]]) -> list[tuple[str, str]]:
-    """Keep one model on a second provider when every configured model shares one account.
-
-    A Krutrim key-database outage fails every Krutrim model. The notes job still
-    has to finish, on the provider that is answering.
-    """
-    names = {provider for provider, model in pairs if provider and model}
-    if len(names) != 1:
-        return pairs
-    only = next(iter(names))
-    if only == "mistral":
-        extra = ("krutrim", settings.KRUTRIM_DEFAULT_MODEL)
-    else:
-        extra = (settings.CONVERSATION_SEMANTIC_PROVIDER, settings.CONVERSATION_SEMANTIC_MODEL)
-    if extra[0] and extra[1] and extra[0] != only and extra not in pairs:
-        return [*pairs, extra]
-    return pairs
+        return list(dict.fromkeys(reversed(fallback)))
+    return [("mistral", model), *dict.fromkeys(fallback)]
 
 
 def provider_model_for(provider_name: str) -> str:

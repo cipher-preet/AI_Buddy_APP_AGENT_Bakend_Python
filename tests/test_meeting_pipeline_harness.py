@@ -8,7 +8,6 @@ from services.conversation.meeting_pipeline.consolidator import (
     recover_unpublished_notes,
 )
 from services.conversation.meeting_pipeline.harness import (
-    TokenProfile,
     artifact_confidence,
     clean_multiline,
     normalize_priority,
@@ -67,11 +66,11 @@ def _ledger(*candidates):
     return ledger
 
 
-def test_bracketed_speaker_label_without_colon_is_parsed():
+def test_legacy_bracketed_speaker_label_is_kept_as_transcript_data():
     turns = turns_from_chunks([_chunk(3, "[Speaker 0] I will send the deck tomorrow")])
-    assert turns[0].speaker == "Speaker 0"
-    assert turns[0].raw_text == "I will send the deck tomorrow"
-    assert format_window_line(turns[0]) == "[3][Speaker 0] I will send the deck tomorrow"
+    assert turns[0].speaker is None
+    assert turns[0].raw_text == "[Speaker 0] I will send the deck tomorrow"
+    assert format_window_line(turns[0]) == "[3] [Speaker 0] I will send the deck tomorrow"
 
 
 def test_multi_speaker_chunk_keeps_per_line_speaker_and_sequence():
@@ -79,16 +78,15 @@ def test_multi_speaker_chunk_keeps_per_line_speaker_and_sequence():
     assert turns[0].speaker is None
     lines = format_window_line(turns[0]).splitlines()
     assert lines == [
-        "[7][Speaker 0] Grace period is ten minutes.",
-        "[7][Speaker 1] And after that?",
-        "[7][Speaker 0] Then delayed.",
+        "[7] [Speaker 0] Grace period is ten minutes.",
+        "[7] [Speaker 1] And after that?",
+        "[7] [Speaker 0] Then delayed.",
     ]
 
 
-def test_single_speaker_multiline_chunk_drops_repeated_labels():
+def test_single_speaker_multiline_chunk_preserves_source_lines():
     turns = turns_from_chunks([_chunk(2, "[Speaker 0] Hello.\n[Speaker 0] How are you?")])
-    assert turns[0].speaker == "Speaker 0"
-    assert turns[0].raw_text == "Hello.\nHow are you?"
+    assert turns[0].raw_text == "[Speaker 0] Hello.\n[Speaker 0] How are you?"
 
 
 def test_rich_task_description_is_not_padded_with_unrelated_ledger_text():
@@ -150,6 +148,16 @@ def test_same_topic_notes_merge_into_structured_body():
     assert merged.body.splitlines()[0] == "Grace period is configurable per shift."
     assert merged.body.splitlines()[1].startswith("- After the grace period")
     assert set(merged.sourceCandidateIds) == {"a", "b"}
+
+
+def test_large_topic_keeps_every_note_across_composition_batches():
+    notes = [ArtifactClaim(
+        artifactKey=f"n{i}", kind="note", title="会議", topic="会議",
+        body=f"項目{i}を確認した。", sourceCandidateIds=[f"c{i}"], evidenceSequences=[i],
+    ) for i in range(27)]
+    composed, _ = compose_artifacts(notes, CandidateLedger(), set(range(27)))
+    assert {sequence for note in composed for sequence in note.evidenceSequences} == set(range(27))
+    assert all(any(original.body in note.body for note in composed) for original in notes)
 
 
 def test_recovery_skips_discarded_noise_and_groups_leftovers_by_topic():
@@ -354,6 +362,18 @@ def test_verifier_rechecks_rows_the_model_omitted():
     assert [item.verdict for item in result] == [VerifierVerdict.SUPPORTED] * 3
 
 
+def test_verifier_does_not_apply_stray_verdicts_by_position():
+    class WrongKeysVerifier(_FlakyVerifier):
+        async def _review_batch(self, batch, sequence_text):
+            rows = await super()._review_batch(batch, sequence_text)
+            return [row.model_copy(update={"artifactKey": f"wrong:{row.artifactKey}"}) for row in rows]
+
+    verifier = WrongKeysVerifier(fail_over=99)
+    result = asyncio.run(verifier.verify(_claims(2), {0: "First fact", 1: "Second fact"}))
+    assert [item.verdict for item in result] == [VerifierVerdict.UNSUPPORTED] * 2
+    assert verifier.batch_sizes == [2, 1, 1]
+
+
 def test_task_output_carries_priority_expected_result_and_calibrated_confidence():
     item = VerifiedArtifact(
         kind="task",
@@ -370,7 +390,7 @@ def test_task_output_carries_priority_expected_result_and_calibrated_confidence(
     )
     task = _to_task(item, "conv", "space", {1: "one", 2: "two"})
     assert task.priority == "High"
-    assert task.body.endswith("Expected result: Arrivals within the grace period are marked on time.")
+    assert task.body.endswith("- Arrivals within the grace period are marked on time.")
     assert 0.5 < task.confidence < 1.0
     assert task.changes["topic"] == "Attendance"
 
@@ -383,14 +403,14 @@ def test_extracted_task_priority_is_lenient():
 
 
 def test_harness_helpers():
-    assert normalize_priority("P1") == "High"
-    assert normalize_priority("later") == "Low"
+    assert normalize_priority("hIgH") == "High"
+    assert normalize_priority("P1") is None
     assert normalize_priority("") is None
     assert clean_multiline("Lead.\n•  one\n* two\n\n\n3) three") == "Lead.\n- one\n- two\n\n- three"
     assert same_topic("Leave master", "leave  Master")
     assert not same_topic("Leave master", "Shift master")
-    profile = TokenProfile(["Speaker 0 talks shift", "Speaker 1 talks leave", "Speaker 0 talks loan", "speaker talks holiday"])
-    assert "speaker" not in profile.distinctive("Speaker 0 shift")
+    assert same_topic("Réunion", "Re\u0301union")
+    assert not same_topic("製品開発", "市場調査")
     assert artifact_confidence(supported=False, field_support={}, repaired=False, source_count=1, evidence_count=1) == 0.2
     assert artifact_confidence(supported=True, field_support={"title": True, "description": True}, repaired=False, source_count=9, evidence_count=9) <= 0.95
 
@@ -438,6 +458,16 @@ def test_outline_merges_sections_tasks_and_ranks_priority():
     assert "Max 10k rows." in notes[0].body and notes[0].evidenceSequences == [4, 5]
     assert stats["tasksMerged"] == 1 and stats["offTopicDropped"] == 1 and stats["prioritiesSet"] == 1
     assert stats["prioritiesBanded"] == 0 and stats["failed"] == 0
+
+
+def test_outline_keeps_named_time_bound_handoff_flagged_as_logistics():
+    from services.conversation.meeting_pipeline.organizer import apply_outline
+    from services.conversation.meeting_pipeline.schemas import MeetingOutlineResponse
+
+    task = ArtifactClaim(artifactKey="handoff", kind="task", title="Send Devon the booking credentials", owner="Mara", dueDate="today", evidenceSequences=[7])
+    kept, stats = apply_outline(MeetingOutlineResponse(offTopicIds=["T1"]), {}, {"T1": task})
+    assert kept == [task]
+    assert stats["offTopicDropped"] == 0
 
 
 def test_organizer_judges_off_topic_from_cited_transcript():
@@ -536,7 +566,7 @@ def test_logistics_review_drops_side_tasks_and_keeps_core_work():
     assert stats["logisticsDropped"] == 1
 
 
-def test_near_duplicate_tasks_collapse_without_umbrella_merges():
+def test_outline_merges_semantic_duplicates_and_composer_merges_exact_copies():
     from services.conversation.meeting_pipeline.organizer import apply_outline
     from services.conversation.meeting_pipeline.schemas import MeetingOutlineResponse
 
@@ -571,14 +601,18 @@ def test_near_duplicate_tasks_collapse_without_umbrella_merges():
         task("g1", "Set the grace period", "Employees stay present for 10 minutes after the shift starts.", 1),
         task("g2", "Set the grace period", "Employees stay present for 20 minutes after the shift starts.", 2),
     ]
-    merged, stats = apply_outline(MeetingOutlineResponse(), {}, {f"T{i}": item for i, item in enumerate([*same, *other], start=1)})
+    drafts = {f"T{i}": item for i, item in enumerate([*same, *other], start=1)}
+    unmerged, _ = apply_outline(MeetingOutlineResponse(), {}, drafts)
+    assert len(unmerged) == 4
+    response = MeetingOutlineResponse(taskMerges=[{"title": "Set payment frequency and limits", "taskIds": ["T1", "T2"]}])
+    merged, stats = apply_outline(response, {}, drafts)
     titles = [item.title for item in merged]
     assert len(merged) == 3
     assert any("payment frequency" in title.casefold() for title in titles)
-    assert stats["nearDuplicatesMerged"] == 1
+    assert stats["tasksMerged"] == 1
     kept, wide = apply_outline(MeetingOutlineResponse(), {}, {f"T{i}": item for i, item in enumerate(copies, start=1)})
-    assert len(kept) >= 2
-    assert wide["umbrellaMergesRejected"] >= 1
+    assert len(kept) == 1
+    assert wide["nearDuplicatesMerged"] == 3
     separate, _stats = apply_outline(
         MeetingOutlineResponse(),
         {},
@@ -635,8 +669,8 @@ def test_outline_rejects_umbrella_task_merges():
 
 
 def test_alias_references_are_stripped_from_text():
-    assert strip_internal_references("Shift is blue (C8).\n- Grace is 10 min [C7, C9]") == "Shift is blue.\n- Grace is 10 min"
-    assert strip_internal_references("Use model C3PO") == "Use model C3PO"
+    assert strip_internal_references("Shift is blue (C8).\n- Grace is 10 min [C7, C9]", {"C7", "C8", "C9"}) == "Shift is blue.\n- Grace is 10 min"
+    assert strip_internal_references("Use model C3PO (C9)", {"C8"}) == "Use model C3PO (C9)"
 
 
 def test_outline_failure_and_excess_drops_are_safe():
@@ -648,7 +682,7 @@ def test_outline_failure_and_excess_drops_are_safe():
     assert len(out) == 4 and stats["offTopicDropped"] == 0
 
 
-def test_merged_note_drops_restated_bullets_and_kind_labels():
+def test_merged_note_preserves_points_and_labels_in_original_wording():
     from services.conversation.meeting_pipeline.composer import _merge_note_group
 
     group = [
@@ -658,7 +692,8 @@ def test_merged_note_drops_restated_bullets_and_kind_labels():
     merged = _merge_note_group(group)
     assert merged.body == (
         "Each shift is fixed or flexible, with fixed shifts using 10-minute slots.\n"
-        "- Grace period is 15 minutes after shift start.\n"
+        "- Shift type: fixed or flexible.\n"
+        "- Requirement: Grace period is 15 minutes after shift start.\n"
         "- Open decision: whether grace applies to night shifts."
     )
 
@@ -667,8 +702,11 @@ def test_restated_detection_keeps_lines_with_new_numbers():
     from services.conversation.meeting_pipeline.composer import _restated
 
     prev = ["Users can add multiple shifts via an Add button and later edit or view each shift."]
-    assert _restated("Add button allows adding multiple shifts.", prev)
+    assert _restated(prev[0], prev)
+    assert not _restated("Add button allows adding multiple shifts.", prev)
     assert not _restated("Grace period is 15 minutes after start.", ["Grace period is 10 minutes after start."])
+    assert not _restated("Review work with Anjali on the campaign.", ["Review work with Ananya on the campaign."])
+    assert not _restated("Google reviews get 70% of the team's marketing attention.", ["Google reviews get 30% of the team's marketing attention."])
     assert not _restated("Overtime requires manager approval.", prev)
 
 
@@ -776,7 +814,7 @@ def test_meeting_pipeline_publishes_tasks_and_notes_to_their_collections():
     assert saved_task["source"] == "meeting"
     assert saved_task["operation"] == "CREATE"
     assert isinstance(saved_task["conversationId"], ObjectId)
-    assert "Expected result:" in saved_task["body"]
+    assert "\n\n- " in saved_task["body"]
     assert saved_note["title"] == "Attendance timing"
     assert saved_note["body"] == "Grace is ten minutes after the shift starts."
     assert "priority" not in saved_note

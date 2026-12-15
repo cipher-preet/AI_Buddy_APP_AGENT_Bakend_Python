@@ -9,17 +9,15 @@ Notes recovery is unchanged and runs after this stage.
 
 from __future__ import annotations
 
-import re
-
 from services.conversation.meeting_pipeline.consolidator import _clip_evidence, _dominant_topic, _optional_text
-from services.conversation.meeting_pipeline.flags import output_language
 from services.conversation.meeting_pipeline.harness import (
     CandidateAliases,
     clean_inline,
     clean_multiline,
+    compatible_assignments,
     normalize_priority,
     normalize_topic,
-    strip_internal_references,
+    text_key,
 )
 from services.conversation.meeting_pipeline.ledger import CandidateLedger
 from services.conversation.meeting_pipeline.llm import generate_structured
@@ -41,8 +39,6 @@ _REVIEW_KINDS = frozenset(
         CandidateKind.ISSUE,
     }
 )
-_TITLE_OVERLAP = 0.72
-_TOKEN_RE = re.compile(r"\w+", re.UNICODE)
 _BATCH_SIZE = 16
 
 
@@ -108,6 +104,8 @@ class TaskEligibilityReviewer:
                     "title": item.title,
                     "description": item.body,
                     "topic": item.topic,
+                    "owner": item.owner,
+                    "dueDate": item.dueDate,
                 }
                 for item in existing_tasks
             ],
@@ -124,13 +122,11 @@ class TaskEligibilityReviewer:
                 for candidate in pending
             ],
             "citedTranscript": lookup,
-            "outputLanguage": output_language(),
             "writingContract": {
                 "taskTitle": "Imperative verb + specific object. Never 'Speaker will...'.",
                 "taskDescription": "2-4 grounded sentences. Never copy the title.",
                 "acceptanceCriteria": "One sentence: the observable result that proves completion.",
                 "priority": "High | Medium | Low relative to this meeting's main objective; Low when explicitly deferred.",
-                "language": "Judge meaning in whatever language the transcript uses. Do not require English.",
                 "dedupe": "Do not emit a task that repeats an existing task or another approved task.",
             },
         }
@@ -146,15 +142,11 @@ class TaskEligibilityReviewer:
         self.last_model = str(model or "unknown")
         approved: list[ArtifactClaim] = []
         for index, item in enumerate(response.tasks or []):
+            item.title = aliases.clean_text(item.title)
+            item.description = aliases.clean_text(item.description)
+            item.acceptanceCriteria = aliases.clean_text(item.acceptanceCriteria)
             item.sourceCandidateIds = aliases.resolve_many(item.sourceCandidateIds, item.evidenceSequences)
             claim = _eligibility_task_claim(item, index, known_ids, ledger, meeting_sequences)
-            if claim is None and str(item.title or "").strip():
-                matched = _best_title_matches(item.title, pending)
-                if matched:
-                    item.sourceCandidateIds = [candidate.candidateId for candidate in matched[:3]]
-                    if not item.evidenceSequences:
-                        item.evidenceSequences = list(matched[0].evidenceSequences)
-                    claim = _eligibility_task_claim(item, index, known_ids, ledger, meeting_sequences)
             if claim is None:
                 continue
             if _task_already_published(claim, existing_tasks + approved):
@@ -181,7 +173,7 @@ def unpublished_review_candidates(
             continue
         if not _is_review_kind(candidate):
             continue
-        if _meaning_already_a_task(candidate.meaning, artifacts):
+        if _meaning_already_a_task(candidate, artifacts):
             continue
         pending.append(candidate)
     return pending
@@ -191,13 +183,15 @@ def unique_task_claims(artifacts: list[ArtifactClaim]) -> list[ArtifactClaim]:
     """Drop repeated Tasks only. Notes keep their original order and contents."""
     kept: list[ArtifactClaim] = []
     seen_tasks: list[ArtifactClaim] = []
-    for item in artifacts:
+    ranked = sorted(artifacts, key=lambda item: (bool(item.owner) + bool(item.dueDate), len(item.body)), reverse=True)
+    for item in ranked:
         if item.kind == "task":
             if _task_already_published(item, seen_tasks):
                 continue
             seen_tasks.append(item)
         kept.append(item)
-    return kept
+    retained = {id(item) for item in kept}
+    return [item for item in artifacts if id(item) in retained]
 
 
 async def recover_unpublished_actions(
@@ -259,8 +253,8 @@ def _eligibility_task_claim(
     ledger: CandidateLedger,
     meeting_sequences: set[int],
 ) -> ArtifactClaim | None:
-    title = strip_internal_references(clean_inline(item.title))
-    body = strip_internal_references(clean_multiline(item.description))
+    title = clean_inline(item.title)
+    body = clean_multiline(item.description)
     if not title:
         return None
     source_ids = [str(value) for value in (item.sourceCandidateIds or []) if str(value) in known_ids]
@@ -285,7 +279,7 @@ def _eligibility_task_claim(
         owner=_optional_text(item.owner),
         dueDate=_optional_text(item.dueDate),
         priority=normalize_priority(getattr(item, "priority", None)),
-        acceptanceCriteria=strip_internal_references(clean_inline(getattr(item, "acceptanceCriteria", ""))),
+        acceptanceCriteria=clean_inline(getattr(item, "acceptanceCriteria", "")),
         topic=normalize_topic(getattr(item, "topic", None)) or _dominant_topic(source_ids, ledger),
         sourceCandidateIds=source_ids,
         evidenceSequences=evidence,
@@ -293,55 +287,31 @@ def _eligibility_task_claim(
 
 
 def _task_already_published(claim: ArtifactClaim, artifacts: list[ArtifactClaim]) -> bool:
-    source = set(claim.sourceCandidateIds)
-    title = _norm(claim.title)
-    blob = _norm(f"{claim.title} {claim.body}")
+    title = text_key(claim.title)
     for item in artifacts:
         if item.kind != "task":
             continue
-        if source and source & set(item.sourceCandidateIds):
-            return True
-        if title and title == _norm(item.title):
-            return True
-        other = _norm(f"{item.title} {item.body}")
-        if _token_overlap(title, _norm(item.title)) >= _TITLE_OVERLAP:
-            return True
-        if _token_overlap(blob, other) >= _TITLE_OVERLAP:
+        if not compatible_assignments([claim, item]) or (claim.owner and not item.owner) or (claim.dueDate and not item.dueDate):
+            continue
+        if title != text_key(item.title):
+            continue
+        same_sources = bool(claim.sourceCandidateIds) and set(claim.sourceCandidateIds) == set(item.sourceCandidateIds)
+        same_details = text_key(claim.body) == text_key(item.body) and text_key(claim.acceptanceCriteria) == text_key(item.acceptanceCriteria)
+        if same_sources or same_details:
             return True
     return False
 
 
-_TITLE_BIND = 0.34
-
-
-def _best_title_matches(title: str, pending: list[MeetingCandidate]) -> list[MeetingCandidate]:
-    """Bind a task the model wrote when its source ids did not resolve.
-
-    An empty task list still approves nothing. This only attaches a title
-    the reviewer already returned to the closest spoken candidate.
-    """
-    folded = _norm(title)
-    scored: list[tuple[float, MeetingCandidate]] = []
-    for candidate in pending:
-        score = _token_overlap(folded, _norm(candidate.meaning))
-        if score >= _TITLE_BIND:
-            scored.append((score, candidate))
-    scored.sort(key=lambda pair: pair[0], reverse=True)
-    if not scored:
-        return []
-    return [scored[0][1]]
-
-
-def _meaning_already_a_task(meaning: str, artifacts: list[ArtifactClaim]) -> bool:
-    seed = _norm(meaning)
+def _meaning_already_a_task(candidate: MeetingCandidate, artifacts: list[ArtifactClaim]) -> bool:
+    seed = text_key(candidate.meaning)
     if not seed:
         return False
     for item in artifacts:
         if item.kind != "task":
             continue
-        if _token_overlap(seed, _norm(item.title)) >= _TITLE_OVERLAP:
-            return True
-        if _token_overlap(seed, _norm(f"{item.title} {item.body}")) >= _TITLE_OVERLAP:
+        if not compatible_assignments([candidate, item]) or (candidate.owner and not item.owner) or (candidate.dueDate and not item.dueDate):
+            continue
+        if seed in {text_key(item.title), text_key(item.body)}:
             return True
     return False
 
@@ -354,27 +324,3 @@ def _is_review_kind(candidate: MeetingCandidate) -> bool:
         return CandidateKind(str(kind)) in _REVIEW_KINDS
     except ValueError:
         return False
-
-
-def _norm(text: str | None) -> str:
-    return " ".join(str(text or "").split()).casefold()
-
-
-def _token_overlap(left: str, right: str) -> float:
-    a = _tokens(left)
-    b = _tokens(right)
-    if not a or not b:
-        return 0.0
-    return len(a & b) / len(a | b)
-
-
-def _tokens(text: str | None) -> set[str]:
-    tokens: set[str] = set()
-    for token in _TOKEN_RE.findall(text or ""):
-        folded = token.casefold()
-        if not folded:
-            continue
-        # Keep non-Latin unigrams (CJK and similar). Drop short ASCII particles only.
-        if len(folded) > 1 or not folded.isascii():
-            tokens.add(folded)
-    return tokens

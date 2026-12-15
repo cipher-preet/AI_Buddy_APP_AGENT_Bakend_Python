@@ -10,6 +10,7 @@ def test_blank_recording_has_no_speech():
     spoken = SimpleNamespace(normalizedText="", rawText="Let's ship the notes.")
     assert meeting_recording_has_speech([blank]) is False
     assert meeting_recording_has_speech([blank, spoken]) is True
+    assert meeting_recording_has_speech([SimpleNamespace(rawText="", normalizedText="", segments=[{"text": "سأراجع التقرير."}])]) is True
 
 
 def test_silent_meeting_still_queues_the_ready_email(monkeypatch):

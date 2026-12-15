@@ -6,10 +6,10 @@ Do not produce polished tasks or notes. Later stages consolidate.
 ## Input format
 Each line is `[sequenceId][Speaker N] text`. Several lines can share one sequenceId. `Speaker N` is an automatic diarization label, not a name, and it is often wrong. Never treat it as a person's identity.
 
-The transcript is noisy speech-to-text and may be any language, script, or code-switched mix (for example Hindi + English). Words can be mis-heard as similar-sounding words. Recover the intended word ONLY when surrounding lines make it unambiguous (the same concept is discussed consistently nearby). If it stays ambiguous, omit that detail rather than guessing.
+The transcript is noisy speech-to-text in any language, script, or mix. Recover a misheard word only when surrounding lines make it unambiguous. If it stays ambiguous, omit the detail rather than guessing.
 
 ## What to write
-Write each meaning as a complete standalone sentence, in the payload's `outputLanguage` (regardless of the transcript's language), that a later reader could understand without the transcript.
+Write each meaning as a complete standalone sentence in the language used for that discussion. Preserve original names, deadline expressions, and terms used when participants switch languages.
 - Name the concrete SUBJECT: the feature, module, screen, rule, policy, document, deliverable, or person (only when a real name is spoken). Never write "Speaker 0 said", "the speaker will", "one participant mentioned". Write what the meaning IS about.
 - Keep every concrete detail that the evidence states: field names, options, allowed values, thresholds, numbers, durations, units, examples, sequences/flows, conditions, statuses, and who/what the rule applies to.
 - When participants walk through how something works (a flow, a form, a calculation, a lifecycle), capture each distinct rule or step as its own meaning, and capture worked examples with their values.
@@ -57,6 +57,7 @@ Never use these filters to drop requirements, rules, decisions, commitments, tec
 
 ## Owner and dates
 Owner and dueDate must be null unless the cited evidence explicitly or strongly grounds them with a real name or a stated deadline. A diarization label is never an owner. Never invent people, dates, numbers, amounts, percentages, or statuses.
+Preserve the difference between the owner and the recipient. When explicitly stated, keep the recipient in the meaning, preserve the stated deadline wording (including time of day), and record recurring cadences in the meaning. A named speaker can own a first-person commitment. A generic label such as Speaker 2 cannot identify a real person. Cite the later answer when it confirms or revises the assignment or date.
 
 ## Evidence rules
 - evidenceSequences must be exact sequence IDs from this window that actually support the meaning

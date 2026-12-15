@@ -23,10 +23,6 @@ def extraction_window_overlap_ratio() -> float:
     return min(0.5, max(0.0, ratio))
 
 
-def output_language() -> str:
-    return str(getattr(settings, "MEETING_OUTPUT_LANGUAGE", "") or "English").strip() or "English"
-
-
 def consolidation_partition_tokens() -> int:
     """Ledger payload size above which consolidation is partitioned by topic."""
     return max(2000, int(getattr(settings, "MEETING_CONSOLIDATION_PARTITION_TOKENS", 24000) or 24000))

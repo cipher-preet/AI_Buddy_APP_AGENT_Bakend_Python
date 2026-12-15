@@ -143,10 +143,12 @@ async def process_meeting_video_chunk(event: EventEnvelope) -> None:
         )
         first_start = segments[0]["startOffsetMs"] if segments else start_offset_ms
         last_end = segments[-1]["endOffsetMs"] if segments else end_offset_ms
+        transcript = str(result.get("transcript") or "").strip()
+        transcript = transcript or "\n".join(segment["text"] for segment in segments)
         await repository.complete_transcript_chunk(
             conversation_id=meeting_session_id,
             sequence_number=sequence,
-            raw_text=str(result.get("transcript") or ""),
+            raw_text=transcript,
             language_code=result.get("language_code"),
             request_id=result.get("request_id"),
             provider=result.get("provider") or "unknown",

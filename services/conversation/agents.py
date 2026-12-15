@@ -1531,7 +1531,7 @@ async def update_space_memory(
         "space-memory-update-v1",
         MemoryUpdateResponse,
         json.dumps(previous.model_dump(by_alias=True), default=str, ensure_ascii=True),
-        json.dumps(summary.model_dump(by_alias=True), default=str, ensure_ascii=True),
+        json.dumps(summary.model_dump(by_alias=True, exclude={"sections"}), default=str, ensure_ascii=True),
         LLMCapability.SIMPLE_SUMMARY,
     )
     return previous.model_copy(

@@ -7,7 +7,7 @@ from services.conversation.eval_metrics import PredictedItem, predicted_from_ext
 from services.conversation.meeting_pipeline.extractor import MeetingCandidateExtractor
 from services.conversation.meeting_pipeline.invariants import apply_invariant_gate, persistence_ready
 from services.conversation.meeting_pipeline.ledger import CandidateLedger
-from services.conversation.meeting_pipeline.pipeline import run_meeting_pipeline
+from services.conversation.meeting_pipeline.pipeline import _carry_candidate_assignments, run_meeting_pipeline, to_window_result
 from services.conversation.meeting_pipeline.schemas import (
     ArtifactClaim,
     CandidateKind,
@@ -144,9 +144,10 @@ class ScriptedConsolidator:
 
 
 class ScriptedVerifier:
-    def __init__(self, unsupported_evidence=None, partial_fields=None):
+    def __init__(self, unsupported_evidence=None, partial_fields=None, resolved_dates=None):
         self.unsupported_evidence = set(unsupported_evidence or [])
         self.partial_fields = partial_fields or {}
+        self.resolved_dates = resolved_dates or {}
         self.calls = 0
         self.supported = 0
         self.partial = 0
@@ -181,6 +182,7 @@ class ScriptedVerifier:
                         body=item.body,
                         owner=item.owner,
                         dueDate=item.dueDate,
+                        dueDateResolved=self.resolved_dates.get(item.artifactKey),
                         sourceCandidateIds=list(item.sourceCandidateIds),
                         evidenceSequences=list(item.evidenceSequences),
                         verdict=verdict,
@@ -369,18 +371,40 @@ def test_persisted_artifacts_do_not_use_confidence_as_truth():
     assert task.changes.get("verificationVerdict") == "SUPPORTED"
 
 
-def test_relative_due_date_is_normalized_only_after_verifier_support():
-    from datetime import datetime, timezone
-
+def test_calendar_date_validator_does_not_guess_from_words_or_invalid_output():
     from services.conversation.meeting_pipeline.dates import normalize_supported_due_date
 
-    meeting_at = datetime(2026, 8, 28, tzinfo=timezone.utc)
-    assert normalize_supported_due_date("tomorrow", meeting_at) == "2026-08-29"
-    assert normalize_supported_due_date("kal", meeting_at) == "2026-08-29"
-    assert normalize_supported_due_date("Friday", meeting_at) == "2026-08-28"
-    assert normalize_supported_due_date("end of month", meeting_at) == "2026-08-31"
-    assert normalize_supported_due_date("this sprint", meeting_at) is None
-    assert normalize_supported_due_date("tomorrow", None) is None
+    assert normalize_supported_due_date("明日", "2026-08-29") == "2026-08-29"
+    assert normalize_supported_due_date("غدًا", "2026-02-30") is None
+    assert normalize_supported_due_date("mañana", None) is None
+    assert normalize_supported_due_date("2026-08-28", "2026-08-29") == "2026-08-28"
+    assert normalize_supported_due_date(None, "2026-08-29") is None
+
+
+def test_deadline_resolver_keeps_original_text_and_ignores_conflicting_or_foreign_rows(monkeypatch):
+    from datetime import datetime, timezone
+
+    from services.conversation.meeting_pipeline.dates import resolve_verified_deadlines
+
+    async def generate(router, capability, prompt, schema, payload, **kwargs):
+        assert payload["referenceDate"] == "2026-12-14"
+        assert [item["deadlineWording"] for item in payload["tasks"]] == ["明日", "cada martes", "غدًا"]
+        return schema(items=[
+            {"taskId": 0, "calendarDate": "2026-12-15"},
+            {"taskId": 1, "calendarDate": None},
+            {"taskId": 2, "calendarDate": "2026-12-15"},
+            {"taskId": 2, "calendarDate": "2026-12-16"},
+            {"taskId": 3, "calendarDate": "2026-12-16"},
+        ]), "mistral", "model"
+
+    monkeypatch.setattr("services.conversation.meeting_pipeline.dates.generate_structured", generate)
+    tasks = [VerifiedArtifact(
+        kind="task", title=value, dueDate=value, evidenceSequences=[index],
+        fieldSupport=FieldSupport(dueDate=index != 3),
+    ) for index, value in enumerate(["明日", "cada martes", "غدًا", "la próxima semana"])]
+    updated = asyncio.run(resolve_verified_deadlines(tasks, {}, datetime(2026, 12, 14, tzinfo=timezone.utc), SimpleNamespace()))
+    assert [task.dueDate for task in updated] == [task.dueDate for task in tasks]
+    assert [task.dueDateResolved for task in updated] == ["2026-12-15", None, None, None]
 
 
 def test_persisted_task_keeps_relative_due_text_and_resolves_iso():
@@ -411,7 +435,7 @@ def test_persisted_task_keeps_relative_due_text_and_resolves_iso():
             router=SimpleNamespace(),
             extractor=extractor,
             consolidator=ScriptedConsolidator(claims),
-            verifier=ScriptedVerifier(),
+            verifier=ScriptedVerifier(resolved_dates={"t-api": "2026-08-29"}),
             meeting_at=datetime(2026, 8, 28, tzinfo=timezone.utc),
         )
     )
@@ -736,6 +760,12 @@ def test_noisy_stt_does_not_persist_invented_numbers():
     )
     assert all("180 members" not in f"{item.title} {item.body}" for item in result.notes)
     assert result.tasks and result.tasks[0].title == "Integrate the API"
+    published = to_window_result(result)
+    action = published.sections[0].items[0]
+    assert published.sections[0].kind == "actions"
+    assert (action.owner, action.dueDateText, action.evidenceSequences) == ("Rahul", "tomorrow", [16])
+    assert "180 members" not in published.model_dump_json()
+    assert "unclear website credit discussion" not in published.importantFacts
 
 
 def test_lenskart_background_is_not_published_and_hrms_meanings_survive():
@@ -1077,6 +1107,79 @@ def test_extractor_strips_neighbor_and_unknown_sequence_ids():
     assert candidates[0].evidenceSequences == [7]
 
 
+def test_transcript_coverage_recovers_a_second_commitment_in_an_already_cited_turn(monkeypatch):
+    calls = []
+
+    async def generate(router, capability, prompt, schema, payload, **kwargs):
+        calls.append((prompt, payload))
+        if len(calls) == 1:
+            return schema(candidates=[{
+                "kind": "ACTION", "meaning": "Shubham will send credentials to Kshitij",
+                "owner": "Shubham", "dueDate": "this evening", "evidenceSequences": [7],
+            }]), "mistral", "test-model"
+        return schema(candidates=[{
+            "kind": "ACTION", "meaning": "Shubham will call the booking vendor tomorrow",
+            "owner": "Shubham", "dueDate": "tomorrow", "evidenceSequences": [7],
+        }, {
+            "kind": "FACT", "meaning": "Hallucinated revenue figure", "evidenceSequences": [99],
+        }]), "mistral", "test-model"
+
+    monkeypatch.setattr("services.conversation.meeting_pipeline.extractor.generate_structured", generate)
+    window = _window(sequences=[7], text="[7][Shubham] I’ll send Kshitij the credentials this evening and call the booking vendor tomorrow.")
+    window.token_count = 80
+    extractor = MeetingCandidateExtractor(SimpleNamespace())
+    candidates = asyncio.run(extractor.extract(window, conversation_id="conv"))
+    assert [item.dueDate for item in candidates] == ["this evening", "tomorrow"]
+    assert calls[1][0] == "meeting-transcript-coverage-v1"
+    assert calls[1][1]["alreadyExtracted"][0]["evidenceSequences"] == [7]
+
+
+def test_unresolved_choice_can_publish_a_note_and_needs_a_concrete_follow_up_to_be_a_task():
+    from services.conversation.meeting_pipeline.consolidator import _note_claim, _task_claim
+    from services.conversation.meeting_pipeline.schemas import ConsolidatedNoteItem, ConsolidatedTaskItem
+
+    ledger = CandidateLedger()
+    ledger.add(_candidate("question", "It is undecided whether to combine the profiles.", [7], kind=CandidateKind.QUESTION))
+    ledger.add(_candidate("action", "Shubham will ask TripAdvisor about combining the profiles.", [8], kind=CandidateKind.ACTION))
+    known = set(ledger.by_id())
+    note = ConsolidatedNoteItem(title="TripAdvisor profiles", body="Open question: whether to combine the profiles.", sourceCandidateIds=["question"])
+    task = ConsolidatedTaskItem(title="Ask TripAdvisor about combining the profiles", sourceCandidateIds=["question"])
+    assert _note_claim(note, 0, known, ledger, {7, 8}) is not None
+    assert _task_claim(task, 0, known, ledger, {7, 8}) is None
+    assert _task_claim(task.model_copy(update={"sourceCandidateIds": ["action"]}), 0, known, ledger, {7, 8}) is not None
+
+
+def test_assignment_evidence_reaches_verifier_when_consolidation_omits_the_fields():
+    ledger = CandidateLedger()
+    ledger.add(_candidate("action", "Mara will send Devon the credentials today.", [7, 8], kind=CandidateKind.ACTION, owner="Mara", due="by 5 pm today"))
+    claim = ArtifactClaim(artifactKey="task", kind="task", title="Send Devon the credentials", sourceCandidateIds=["action"], evidenceSequences=[7])
+    seeded, = _carry_candidate_assignments([claim], ledger)
+    assert (seeded.owner, seeded.dueDate, seeded.evidenceSequences) == ("Mara", "by 5 pm today", [7, 8])
+
+
+def test_named_commitment_absent_from_verified_output_is_reviewed_again():
+    action = _candidate("handoff", "Mara will send Devon the booking credentials tonight.", [7], kind=CandidateKind.ACTION, owner="Mara", due="tonight")
+    claim = ArtifactClaim(artifactKey="handoff", kind="task", title="Send Devon the booking credentials", body=action.meaning, sourceCandidateIds=["handoff"], evidenceSequences=[7])
+
+    class OmitFromOutline:
+        async def organize(self, artifacts, sequence_text):
+            return [], {}
+
+    class Reviewer:
+        async def review(self, pending, artifacts, ledger, sequence_text):
+            assert [item.candidateId for item in pending] == ["handoff"]
+            return [claim]
+
+    result = asyncio.run(run_meeting_pipeline(
+        [_chunk(7, action.meaning)], "conv", "user_1", "space_1",
+        router=SimpleNamespace(), extractor=ScriptedExtractor(by_owned={(7,): [action]}),
+        consolidator=ScriptedConsolidator([claim]), verifier=ScriptedVerifier(),
+        task_eligibility=Reviewer(), organizer=OmitFromOutline(),
+    ))
+    assert [(task.ownerText, task.dueDateText) for task in result.tasks] == [("Mara", "tonight")]
+    assert result.observability["post_verification_pending_actions"] == 1
+
+
 def test_extractor_does_not_treat_schema_failure_as_empty_candidates():
     from services.llm.errors import StructuredOutputError
     from services.llm.openai_compatible import parse_structured_content
@@ -1137,6 +1240,28 @@ def test_short_and_long_finalization_use_meeting_pipeline(monkeypatch):
     asyncio.run(workflow._run_short_session_finalization(conversation, run, []))
     asyncio.run(workflow._run_incremental_finalization(conversation, run, []))
     assert used == ["short_raw_transcript", "long_checkpoint_synthesis"]
+
+
+def test_processing_without_prebuilt_windows_uses_the_same_meeting_pipeline(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from services.conversation.models import ConversationStatus
+
+    conversation = SimpleNamespace(id="session", sourceType="meeting_extension", status=ConversationStatus.READY_FOR_PROCESSING)
+    repository = SimpleNamespace(
+        get_conversation=AsyncMock(return_value=conversation),
+        create_extraction_run=AsyncMock(return_value=SimpleNamespace(id="run")),
+        transition=AsyncMock(),
+    )
+    workflow = ConversationProcessingWorkflow(repository, SimpleNamespace(route=lambda _: (SimpleNamespace(name="mistral"), "model")))
+    monkeypatch.setattr(settings, "ENABLE_INCREMENTAL_MEETING_PROCESSING", False)
+    monkeypatch.setattr(settings, "ENABLE_MEETING_PIPELINE", True)
+    monkeypatch.setattr("services.conversation.workflow.require_active_lease", AsyncMock())
+    monkeypatch.setattr(workflow, "_finish_silent_meeting", AsyncMock(return_value=False))
+    finalize = AsyncMock()
+    monkeypatch.setattr(workflow, "_run_meeting_pipeline_finalization", finalize)
+    asyncio.run(workflow.run("session"))
+    finalize.assert_awaited_once_with(conversation, repository.create_extraction_run.return_value, [], path="short_raw_transcript")
 
 
 def test_verifier_accepts_supported_hinglish_paraphrase_payload():

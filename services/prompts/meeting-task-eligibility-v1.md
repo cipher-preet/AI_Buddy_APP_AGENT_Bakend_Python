@@ -8,7 +8,7 @@ You receive:
 Decide from meaning, not from language, script, or wording. The transcript may be any language, mixed languages, or noisy speech-to-text. `Speaker N` labels are automatic diarization, never real names or owners.
 
 Your job is not to invent work. Approve a Task only when ALL of these are true:
-1. The meeting makes the work necessary: participants committed to, instructed, agreed to, or planned it; OR they agreed a capability/rule is needed in the product/process under discussion (the work is implementing it); OR they identified a defect or wrong behavior (the work is fixing it); OR they left an implementation-blocking question open (the work is deciding it)
+1. The meeting makes the work necessary: participants committed to, instructed, agreed to, or planned it; OR they agreed a capability/rule is needed in the product/process under discussion (the work is implementing it); OR they identified a defect or wrong behavior and intended to address it. An open question, proposal, or unresolved choice is a note unless someone agreed to a concrete follow-up to resolve it.
 2. The work is specific enough that a later reader can act on it (concrete object, deliverable, or step) — the object must be recoverable despite speech-to-text noise
 3. It is not already covered by an existing published Task (same work, paraphrase, translation, sub-part of an existing deliverable, or subsumed workstream)
 4. It is not pure memory: a background fact, rationale, speculation, idea, or completed past work
@@ -24,7 +24,7 @@ Reject when the candidate is:
 When several unpublished candidates are the same work in different words or languages, emit ONE task and cite all supporting candidate IDs. Independent deliverables stay independent tasks; do not explode one feature into per-field tasks.
 
 When approving:
-- title: imperative verb + specific object, in the payload's `outputLanguage`
+- title: a specific, actionable heading in the language of the cited discussion
 - description: 2-4 grounded sentences using only cited candidate meanings and transcript lines. Never copy the title. Include rules, values, constraints, or open points when present.
 - acceptanceCriteria: one sentence describing the observable result that proves completion
 - priority: High (core to the meeting's main objective, blocking, or urgent) | Medium (needed, secondary) | Low (explicitly deferred or nice-to-have)

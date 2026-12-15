@@ -14,17 +14,16 @@ Any failure leaves the artifacts unchanged.
 from __future__ import annotations
 
 import math
-import re
 
-from services.conversation.event_pipeline.textutil import content_tokens, normalize_text
-from services.conversation.meeting_pipeline.composer import _already_covered, _as_sentence, _merge_note_group
-from services.conversation.meeting_pipeline.flags import output_language
+from services.conversation.meeting_pipeline.composer import _already_covered, _merge_note_group
 from services.conversation.meeting_pipeline.harness import (
-    TokenProfile,
     clean_inline,
+    clean_multiline,
+    compatible_assignments,
     normalize_priority,
     normalize_topic,
     strip_internal_references,
+    text_key,
 )
 from services.conversation.meeting_pipeline.llm import generate_structured
 from services.conversation.meeting_pipeline.observability import log_pipeline
@@ -43,16 +42,9 @@ _EVIDENCE_CHARS = 240
 _MAX_OFF_TOPIC_SHARE = 0.25
 # Merging more tasks than this produces an umbrella task that is no longer assignable.
 _MAX_TASK_MERGE = 3
-# Near-duplicate tasks share distinctive wording or cited candidates. Generic words
-# (the meeting's own main nouns) are ignored by TokenProfile, so no topic list is used.
-_DUP_OVERLAP = 0.55
-_DUP_SHARED = 4
-_DUP_REPEAT = 0.62
-_DUP_SOURCE = 0.5
 # Priority is a rank, not a label the model can apply to everything.
 _MIN_BANDS = 4
 _HIGH_SHARE = 0.25
-_NUMBER_RE = re.compile(r"\d+")
 _PRIORITY_ORDER = {"High": 0, "Medium": 1, "Low": 2}
 
 
@@ -76,7 +68,6 @@ class MeetingOutlineOrganizer:
         note_ids = {f"N{index}": item for index, item in enumerate(notes, start=1)}
         task_ids = {f"T{index}": item for index, item in enumerate(tasks, start=1)}
         payload = {
-            "outputLanguage": output_language(),
             "notes": [_preview(key, item, sequence_text) for key, item in note_ids.items()],
             "tasks": [_preview(key, item, sequence_text) for key, item in task_ids.items()],
         }
@@ -106,14 +97,16 @@ class MeetingOutlineOrganizer:
         sequence_text: dict[int, str] | None,
         stats: dict[str, int],
     ) -> tuple[list[ArtifactClaim], dict[str, int]]:
-        """Second look at non-core tasks. High-ranked work is not eligible for removal."""
-        review = [item for item in artifacts if item.kind == "task" and item.priority != "High"]
+        """Review low-priority work that has no explicit owner-and-deadline assignment."""
+        review = [
+            item for item in artifacts
+            if item.kind == "task" and item.priority != "High" and not _has_explicit_assignment(item)
+        ]
         if len(review) < 2 or not sequence_text:
             return artifacts, stats
         notes = [item for item in artifacts if item.kind == "note"]
         ids = {f"L{index}": item for index, item in enumerate(review, start=1)}
         payload = {
-            "outputLanguage": output_language(),
             "meetingSubject": [item.title for item in notes if item.title][:24],
             "candidates": [_preview(key, item, sequence_text) for key, item in ids.items()],
         }
@@ -157,6 +150,7 @@ def apply_outline(
     stats = {**_empty_stats(), **(stats or {})}
     total = len(note_ids) + len(task_ids)
     off_topic = {key for key in (_ref(value) for value in response.offTopicIds) if key in note_ids or key in task_ids}
+    off_topic.difference_update(key for key, item in task_ids.items() if _has_explicit_assignment(item))
     if len(off_topic) > max(1, int(total * _MAX_OFF_TOPIC_SHARE)):
         off_topic = set()
     stats["offTopicDropped"] = len(off_topic)
@@ -176,11 +170,14 @@ def apply_outline(
     used: set[str] = set()
     for merge in response.taskMerges:
         keys = _unique(merge.taskIds, tasks, used)
+        claims = [tasks[key] for key in keys]
         if len(keys) < 2 or len(keys) > _MAX_TASK_MERGE:
             stats["umbrellaMergesRejected"] += int(len(keys) > _MAX_TASK_MERGE)
             continue
+        if not compatible_assignments(claims):
+            continue
         used.update(keys)
-        merged = _merge_tasks([tasks[key] for key in keys], merge.title)
+        merged = _merge_tasks(claims, merge.title)
         explicit = next((priorities[key] for key in keys if priorities.get(key)), None)
         groups.append((merged.model_copy(update={"priority": explicit}) if explicit else merged, keys))
         stats["tasksMerged"] += len(keys) - 1
@@ -227,14 +224,18 @@ def _empty_stats() -> dict[str, int]:
 
 
 def _preview(key: str, item: ArtifactClaim, sequence_text: dict[int, str] | None = None) -> dict:
-    body = normalize_text(item.body)
+    body = clean_inline(item.body)
     row = {"id": key, "title": item.title, "topic": item.topic, "body": body[:_BODY_PREVIEW]}
     if item.kind == "task":
-        row["priority"] = item.priority
+        row.update(priority=item.priority, owner=item.owner, dueDate=item.dueDate)
     evidence = _evidence_lines(item, sequence_text)
     if evidence:
         row["evidence"] = evidence
     return row
+
+
+def _has_explicit_assignment(item: ArtifactClaim) -> bool:
+    return bool(item.owner and item.dueDate)
 
 
 def _evidence_lines(item: ArtifactClaim, sequence_text: dict[int, str] | None) -> list[str]:
@@ -243,11 +244,11 @@ def _evidence_lines(item: ArtifactClaim, sequence_text: dict[int, str] | None) -
         return []
     lines: list[str] = []
     if item.evidenceSequences:
-        preceding = normalize_text(sequence_text.get(min(item.evidenceSequences) - 1) or "")
+        preceding = clean_inline(sequence_text.get(min(item.evidenceSequences) - 1))
         if preceding:
             lines.append(preceding[:_EVIDENCE_CHARS])
     for sequence in item.evidenceSequences:
-        text = normalize_text(sequence_text.get(sequence) or "")
+        text = clean_inline(sequence_text.get(sequence))
         if not text:
             continue
         lines.append(text[:_EVIDENCE_CHARS])
@@ -300,113 +301,23 @@ def _collapse_near_duplicates(
     groups: list[tuple[ArtifactClaim, list[str]]],
     stats: dict[str, int],
 ) -> list[tuple[ArtifactClaim, list[str]]]:
-    """Fold tasks that describe the same deliverable. Groups larger than the cap stay split."""
-    if len(groups) < 2:
-        return groups
-    claims = [claim for claim, _keys in groups]
-    profile = TokenProfile([f"{item.title} {item.body}" for item in claims])
-    pairs: list[tuple[float, int, int]] = []
-    for left in range(len(claims)):
-        for right in range(left + 1, len(claims)):
-            score = _duplicate_score(claims[left], claims[right], profile)
-            if score is not None:
-                pairs.append((score, left, right))
-    pairs.sort(key=lambda item: item[0], reverse=True)
-    parent = list(range(len(claims)))
-    members: dict[int, list[int]] = {index: [index] for index in range(len(claims))}
-
-    def find(index: int) -> int:
-        while parent[index] != index:
-            parent[index] = parent[parent[index]]
-            index = parent[index]
-        return index
-
-    for _score, left, right in pairs:
-        root_left, root_right = find(left), find(right)
-        if root_left == root_right:
-            continue
-        if len(members[root_left]) + len(members[root_right]) > _MAX_TASK_MERGE:
-            stats["umbrellaMergesRejected"] += 1
-            continue
-        parent[root_right] = root_left
-        members[root_left].extend(members.pop(root_right))
-
+    """Only the outline model decides whether differently worded tasks are the same work."""
+    by_text: dict[tuple[str, ...], list[tuple[ArtifactClaim, list[str]]]] = {}
+    for claim, keys in groups:
+        identity = tuple(text_key(value) for value in (
+            claim.title, claim.body, claim.acceptanceCriteria, claim.owner, claim.dueDate, claim.topic,
+        ))
+        by_text.setdefault(identity, []).append((claim, keys))
     collapsed: list[tuple[ArtifactClaim, list[str]]] = []
-    for indexes in members.values():
-        if len(indexes) == 1:
-            collapsed.append(groups[indexes[0]])
+    for identical in by_text.values():
+        if len(identical) == 1:
+            collapsed.extend(identical)
             continue
-        ordered = sorted(indexes, key=lambda index: min(groups[index][0].evidenceSequences or [10**9]))
-        grouped = [groups[index] for index in ordered]
-        title = _specific_title([item for item, _keys in grouped], profile)
-        keys = [key for _item, group_keys in grouped for key in group_keys]
-        collapsed.append((_merge_tasks([item for item, _keys in grouped], title), keys))
-        stats["nearDuplicatesMerged"] += len(grouped) - 1
+        merged = _merge_tasks([item for item, _ in identical], identical[0][0].title)
+        collapsed.append((merged, [key for _, keys in identical for key in keys]))
+        stats["nearDuplicatesMerged"] += len(identical) - 1
     collapsed.sort(key=lambda item: min(item[0].evidenceSequences or [10**9]))
     return collapsed
-
-
-def _duplicate_score(left: ArtifactClaim, right: ArtifactClaim, profile: TokenProfile) -> float | None:
-    left_sources = {value for value in left.sourceCandidateIds if value}
-    right_sources = {value for value in right.sourceCandidateIds if value}
-    if left_sources and right_sources:
-        overlap = len(left_sources & right_sources) / min(len(left_sources), len(right_sources))
-        if overlap >= _DUP_SOURCE:
-            return 2 + overlap
-    if _conflicting_numbers(left.body, right.body):
-        return None
-    generic = {_fold_token(token) for token in profile.generic}
-    left_text = f"{left.title} {left.body}"
-    right_text = f"{right.title} {right.body}"
-    left_tokens = _folded_tokens(left_text, generic)
-    right_tokens = _folded_tokens(right_text, generic)
-    smaller = min(len(left_tokens), len(right_tokens))
-    shared = left_tokens & right_tokens
-    if smaller and len(shared) >= _DUP_SHARED and len(shared) / smaller >= _DUP_OVERLAP:
-        return len(shared) / smaller
-    # Wording repeated across the meeting is marked generic, which hides duplicates.
-    if smaller < _DUP_SHARED:
-        full_left = _folded_tokens(left_text, set())
-        full_right = _folded_tokens(right_text, set())
-        union = full_left | full_right
-        intersection = full_left & full_right
-        if union and len(intersection) >= _DUP_SHARED and len(intersection) / len(union) >= _DUP_REPEAT:
-            return len(intersection) / len(union)
-    return None
-
-
-def _folded_tokens(text: str, generic: set[str]) -> set[str]:
-    return {
-        folded
-        for token in content_tokens(text)
-        if not token.isdigit() and (folded := _fold_token(token)) not in generic and len(folded) > 1
-    }
-
-
-def _fold_token(token: str) -> str:
-    value = token.casefold()
-    if len(value) > 5 and value.endswith("ing"):
-        value = value[:-3]
-    elif len(value) > 4 and value.endswith("ed"):
-        value = value[:-2]
-    elif len(value) > 4 and value.endswith("s") and not value.endswith("ss"):
-        value = value[:-1]
-    return value
-
-
-def _conflicting_numbers(left: str, right: str) -> bool:
-    left_numbers = set(_NUMBER_RE.findall(left or ""))
-    right_numbers = set(_NUMBER_RE.findall(right or ""))
-    return bool(left_numbers and right_numbers and not left_numbers & right_numbers)
-
-
-def _specific_title(claims: list[ArtifactClaim], profile: TokenProfile) -> str:
-    ranked = sorted(
-        claims,
-        key=lambda item: (len(profile.distinctive(item.title)), len(normalize_text(item.title))),
-        reverse=True,
-    )
-    return ranked[0].title
 
 
 def _ref(value: object) -> str:
@@ -430,27 +341,25 @@ def _merge_tasks(group: list[ArtifactClaim], title: str) -> ArtifactClaim:
     source_ids: list[str] = []
     evidence: list[int] = []
     for item in ordered:
-        text = normalize_text(item.body) or normalize_text(item.title)
+        text = clean_multiline(item.body) or clean_inline(item.title)
         if text and not any(_already_covered(text, prev) for prev in parts):
-            parts.append(_as_sentence(text))
-        accept = normalize_text(item.acceptanceCriteria or "")
+            parts.append(text)
+        accept = clean_inline(item.acceptanceCriteria)
         if accept and not any(_already_covered(accept, prev) for prev in criteria):
-            criteria.append(_as_sentence(accept))
+            criteria.append(accept)
         source_ids.extend(value for value in item.sourceCandidateIds if value not in source_ids)
         evidence.extend(value for value in item.evidenceSequences if value not in evidence)
-    owners = {item.owner for item in ordered if item.owner}
-    dues = {item.dueDate for item in ordered if item.dueDate}
     ranked = [item.priority for item in ordered if item.priority in _PRIORITY_ORDER]
     clean_title = clean_inline(strip_internal_references(title))
     return lead.model_copy(
         update={
             "title": clean_title if clean_title and len(clean_title) <= 120 else lead.title,
-            "body": " ".join(parts),
-            "acceptanceCriteria": " ".join(criteria),
+            "body": "\n\n".join(parts),
+            "acceptanceCriteria": "\n".join(criteria),
             "sourceCandidateIds": source_ids,
             "evidenceSequences": evidence,
-            "owner": owners.pop() if len(owners) == 1 else None,
-            "dueDate": dues.pop() if len(dues) == 1 else None,
+            "owner": next((item.owner for item in ordered if item.owner), None),
+            "dueDate": next((item.dueDate for item in ordered if item.dueDate), None),
             "priority": min(ranked, key=_PRIORITY_ORDER.__getitem__) if ranked else lead.priority,
         }
     )

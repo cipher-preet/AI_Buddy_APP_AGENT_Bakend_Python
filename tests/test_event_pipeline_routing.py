@@ -29,6 +29,7 @@ from services.conversation.models import EvidenceSpan, ExtractedTask, STTStatus,
 from services.llm.errors import LLMProviderError, StructuredOutputError
 from services.llm.fallback import FallbackLLMProvider, LLMRouteCandidate
 from services.llm.router import LLMCapability, LLMRouter
+from services.llm.routing_policy import conversation_route_spec
 from services.llm.schema_adapter import MALFORMED_JSON
 from services.llm.structured_output import structured_modes_for as public_structured_modes
 from tests.test_provider_routing import _ci_router, _candidate_models, _candidate_names
@@ -192,7 +193,7 @@ def test_final_synthesis_routes_through_high_accuracy_reasoning():
     assert HIGH_ACCURACY_SYNTHESIS == LLMCapability.FINAL_SYNTHESIS
     assert LLMCapability.FINAL_SYNTHESIS in router.requested
     assert LLMCapability.SEMANTIC_EXTRACTION not in router.requested
-    assert _candidate_models(_ci_router(), LLMCapability.FINAL_SYNTHESIS)[0] == settings.CONVERSATION_SYNTHESIS_MODEL
+    assert _candidate_models(_ci_router(), LLMCapability.FINAL_SYNTHESIS)[0] == conversation_route_spec(LLMCapability.FINAL_SYNTHESIS)[0][1]
     assert synthesizer.calls == 1
 
 
@@ -214,33 +215,30 @@ def test_validation_routes_through_validation_capability():
     assert validator.requested_capabilities == [LLMCapability.VALIDATION]
     names = _candidate_names(_ci_router(), LLMCapability.VALIDATION)
     models = _candidate_models(_ci_router(), LLMCapability.VALIDATION)
-    assert names[0] == settings.CONVERSATION_VALIDATION_FALLBACK_PROVIDER
-    assert models[0] == settings.CONVERSATION_VALIDATION_FALLBACK_MODEL
-    assert names[-1] == settings.CONVERSATION_VALIDATION_PROVIDER
-    assert models[-1] == settings.CONVERSATION_VALIDATION_MODEL
+    assert names[0] == settings.CONVERSATION_VALIDATION_PROVIDER
+    assert models[0] == settings.CONVERSATION_VALIDATION_MODEL
+    assert names[-1] == settings.CONVERSATION_VALIDATION_FALLBACK_PROVIDER
+    assert models[-1] == settings.CONVERSATION_VALIDATION_FALLBACK_MODEL
 
 
-def test_event_pipeline_evidence_validation_prefers_gpt_oss_120b():
+def test_event_pipeline_evidence_validation_prefers_mistral():
     assert capability_for_stage(PipelineStage.VALIDATION) == LLMCapability.VALIDATION
     models = _candidate_models(_ci_router(), LLMCapability.VALIDATION)
     names = _candidate_names(_ci_router(), LLMCapability.VALIDATION)
     provider, model = _ci_router().route(LLMCapability.VALIDATION)
-    assert names[0] == "krutrim"
-    assert models[0] == "gemma-4-31b-it"
-    assert model == "gemma-4-31b-it"
-    assert getattr(provider, "name", None) == "krutrim"
-    assert names[-1] == settings.CONVERSATION_VALIDATION_PROVIDER
-    assert models[-1] == settings.CONVERSATION_VALIDATION_MODEL
-    assert models[-1] != "gpt-oss-120b" or len(models) == 1
+    assert names == ["mistral", "krutrim", "krutrim"]
+    assert models == ["ministral-14b-latest", "gpt-oss-120b", "gemma-4-31b-it"]
+    assert model == "ministral-14b-latest"
+    assert getattr(provider, "name", None) == "mistral"
 
 
 def test_provider_failure_uses_existing_fallback_chain():
     failing = SchemaProvider(
-        "krutrim",
-        error=LLMProviderError("krutrim down", retryable=True, status_code=500, failure_reason="HTTP_ERROR"),
+        "mistral",
+        error=LLMProviderError("mistral down", retryable=True, status_code=500, failure_reason="HTTP_ERROR"),
     )
-    backup = SchemaProvider("mistral")
-    router = _llm_router(krutrim=failing, mistral=backup)
+    backup = SchemaProvider("krutrim")
+    router = _llm_router(mistral=failing, krutrim=backup)
     response, provider, model = asyncio.run(
         generate_structured_for_stage(
             router,
@@ -251,20 +249,21 @@ def test_provider_failure_uses_existing_fallback_chain():
         )
     )
     assert isinstance(response, ArtifactValidationResponse)
-    assert failing.calls == 2
+    assert failing.calls == 1
     assert backup.calls == 1
     assert LLMCapability.VALIDATION in router.requested
-    assert getattr(provider, "last_successful_provider", None) in {"mistral", None} or backup.calls == 1
+    assert getattr(provider, "last_successful_provider", None) == "krutrim"
 
 
 def test_context_overflow_does_not_discard_fitting_fallback(monkeypatch):
+    primary_model = conversation_route_spec(LLMCapability.FINAL_SYNTHESIS)[0][1]
     monkeypatch.setattr(
         settings,
         "LLM_MODEL_CONTEXT_TOKENS",
-        "gpt-oss-120b:2000,gemma-4-31b-it:131072,ministral-14b-latest:262144",
+        f"{primary_model}:2000,gpt-oss-120b:2000,gemma-4-31b-it:131072",
     )
     router = _ci_router()
-    primary_budget = safe_input_budget("krutrim", model="gpt-oss-120b")
+    primary_budget = safe_input_budget("mistral", model=primary_model)
     fallback_budget = safe_input_budget("krutrim", model="gemma-4-31b-it")
     assert primary_budget < fallback_budget
     estimated = primary_budget + 500
@@ -278,6 +277,7 @@ def test_context_overflow_does_not_discard_fitting_fallback(monkeypatch):
     assert models[0] != "gpt-oss-120b" or primary_budget >= estimated
     if primary_budget < estimated <= fallback_budget:
         assert models[0] == "gemma-4-31b-it"
+        assert primary_model not in models
         assert "gpt-oss-120b" not in models
 
 
@@ -430,9 +430,9 @@ def test_model_route_logs_use_intended_capability_names():
         "gpt-oss-120b",
         "gemma-4-31b-it",
     ]
-    assert _candidate_models(_ci_router(), LLMCapability.FINAL_SYNTHESIS)[0] == "gpt-oss-120b"
-    assert _candidate_models(_ci_router(), LLMCapability.VALIDATION)[0] == settings.CONVERSATION_VALIDATION_FALLBACK_MODEL
-    assert _candidate_models(_ci_router(), LLMCapability.VALIDATION)[-1] == settings.CONVERSATION_VALIDATION_MODEL
+    assert _candidate_models(_ci_router(), LLMCapability.FINAL_SYNTHESIS)[0] == "zai-glm-5-3-flash"
+    assert _candidate_models(_ci_router(), LLMCapability.VALIDATION)[0] == settings.CONVERSATION_VALIDATION_MODEL
+    assert _candidate_models(_ci_router(), LLMCapability.VALIDATION)[-1] == settings.CONVERSATION_VALIDATION_FALLBACK_MODEL
 
     obs = PipelineObservability()
     token = bind_observability(obs)

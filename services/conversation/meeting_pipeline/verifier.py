@@ -98,23 +98,12 @@ class ArtifactEvidenceVerifier:
             left = await self._review_resilient(batch[:middle], sequence_text)
             right = await self._review_resilient(batch[middle:], sequence_text)
             return {**left, **right}
-        keys = {claim.artifactKey for claim in batch}
-        rows = {str(getattr(item, "artifactKey", "")): item for item in items}
-        missing = [claim for claim in batch if claim.artifactKey not in rows]
-        stray = [item for item in items if str(getattr(item, "artifactKey", "")) not in keys]
-        if missing and len(stray) == len(missing):
-            for claim, item in zip(missing, stray):
-                rows[claim.artifactKey] = item
-            missing = []
-        if missing:
-            for claim in missing:
-                try:
-                    retry = await self._review_batch([claim], sequence_text)
-                except Exception as error:
-                    reraise_if_hard_runtime(error)
-                    continue
-                if retry:
-                    rows[claim.artifactKey] = retry[0]
+        rows = _keyed_verdicts(batch, items)
+        for claim in batch:
+            if claim.artifactKey in rows:
+                continue
+            retry = await self._review_batch([claim], sequence_text)
+            rows.update(_keyed_verdicts([claim], retry))
         return rows
 
     async def _review_batch(self, batch: list[ArtifactClaim], sequence_text: dict[int, str]) -> list:
@@ -161,7 +150,8 @@ class ArtifactEvidenceVerifier:
                 # Keep repaired owner/dueDate for re-review. fieldSupport from the
                 # first pass must not wipe values the repair just grounded.
                 repaired = await self._llm_repair(stripped, sequence_text)
-            except Exception:
+            except Exception as error:
+                reraise_if_hard_runtime(error)
                 repaired = stripped
         claim = ArtifactClaim(
             artifactKey=repaired.artifactKey,
@@ -176,8 +166,8 @@ class ArtifactEvidenceVerifier:
             sourceCandidateIds=repaired.sourceCandidateIds,
             evidenceSequences=repaired.evidenceSequences,
         )
-        rows = await self._review_batch([claim], sequence_text)
-        row = rows[0] if rows else None
+        rows = await self._review_resilient([claim], sequence_text)
+        row = rows.get(claim.artifactKey)
         result = apply_field_support(_apply_verdict(claim, row))
         result.repaired = True
         if result.verdict != VerifierVerdict.SUPPORTED:
@@ -224,12 +214,30 @@ class ArtifactEvidenceVerifier:
         )
 
 
+def _keyed_verdicts(batch: list[ArtifactClaim], items: list) -> dict:
+    keys = {claim.artifactKey for claim in batch}
+    rows = {}
+    duplicates = set()
+    for item in items:
+        key = item.artifactKey
+        if key not in keys or key in duplicates:
+            continue
+        if key in rows:
+            duplicates.add(key)
+            rows.pop(key)
+        else:
+            rows[key] = item
+    return rows
+
+
 def apply_field_support(item: VerifiedArtifact) -> VerifiedArtifact:
     """Null owner/dueDate unless the verifier explicitly supported those fields."""
     support = item.fieldSupport or FieldSupport()
     owner = item.owner if support.owner is True else None
     due = item.dueDate if support.dueDate is True else None
-    return item.model_copy(update={"owner": owner, "dueDate": due, "fieldSupport": support})
+    return item.model_copy(update={
+        "owner": owner, "dueDate": due, "dueDateResolved": item.dueDateResolved if due else None, "fieldSupport": support,
+    })
 
 
 def _apply_verdict(claim: ArtifactClaim, row) -> VerifiedArtifact:
@@ -256,16 +264,25 @@ def _apply_verdict(claim: ArtifactClaim, row) -> VerifiedArtifact:
             dumped = getattr(raw_support, "model_dump", None)
             if callable(dumped):
                 support = FieldSupport.model_validate(dumped())
-        if "owner" in {field.casefold() for field in unsupported}:
+        fields = {field.casefold() for field in unsupported}
+        if fields & {"owner", "ownertext"}:
             support = support.model_copy(update={"owner": False})
-        if "duedate" in {field.casefold() for field in unsupported} or "duedatetext" in {field.casefold() for field in unsupported}:
+        if fields & {"duedate", "duedatetext"}:
             support = support.model_copy(update={"dueDate": False})
+        if verdict == VerifierVerdict.SUPPORTED and (
+            support.title is not True
+            or (bool(claim.body or claim.acceptanceCriteria) and support.description is not True)
+            or bool(fields - {name.casefold() for name in _METADATA_FIELDS})
+        ):
+            verdict = VerifierVerdict.PARTIALLY_SUPPORTED
+            reason = "inconsistent_field_support"
     return VerifiedArtifact(
         kind=claim.kind,
         title=claim.title,
         body=claim.body,
         owner=claim.owner,
         dueDate=claim.dueDate,
+        dueDateResolved=getattr(row, "dueDateResolved", None),
         priority=claim.priority,
         acceptanceCriteria=claim.acceptanceCriteria,
         topic=claim.topic,

@@ -133,38 +133,38 @@ def test_semantic_extraction_selects_mistral_glm_flash_with_gemma_fallback():
     assert conversation_route_spec(LLMCapability.SEMANTIC_EXTRACTION) == expected
 
 
-def test_final_synthesis_selects_krutrim_gpt_oss_120b():
+def test_final_synthesis_selects_mistral_before_krutrim():
     router = _ci_router()
     names = _candidate_names(router, LLMCapability.FINAL_SYNTHESIS)
     models = _candidate_models(router, LLMCapability.FINAL_SYNTHESIS)
     provider, model = router.route(LLMCapability.FINAL_SYNTHESIS)
-    assert names == ["krutrim", "krutrim", "mistral"]
-    assert models == ["gpt-oss-120b", "gemma-4-31b-it", "zai-glm-5-3-flash"]
-    assert getattr(provider, "name", None) == "krutrim"
-    assert model == "gpt-oss-120b"
+    assert names == ["mistral", "krutrim", "krutrim"]
+    assert models == ["zai-glm-5-3-flash", "gpt-oss-120b", "gemma-4-31b-it"]
+    assert getattr(provider, "name", None) == "mistral"
+    assert model == "zai-glm-5-3-flash"
     assert conversation_route_spec(LLMCapability.FINAL_SYNTHESIS) == [
+        ("mistral", "zai-glm-5-3-flash"),
         ("krutrim", "gpt-oss-120b"),
         ("krutrim", "gemma-4-31b-it"),
-        ("mistral", "zai-glm-5-3-flash"),
     ]
 
 
-def test_default_validation_selects_krutrim_gpt_oss_120b():
+def test_default_validation_selects_mistral_before_krutrim():
     router = _ci_router()
     names = _candidate_names(router, LLMCapability.VALIDATION)
     models = _candidate_models(router, LLMCapability.VALIDATION)
     provider, model = router.route(LLMCapability.VALIDATION)
-    assert names[0] == "krutrim"
-    assert models[0] == "gemma-4-31b-it"
-    assert getattr(provider, "name", None) == "krutrim"
-    assert model == "gemma-4-31b-it"
+    assert names[0] == "mistral"
+    assert models[0] == "ministral-14b-latest"
+    assert getattr(provider, "name", None) == "mistral"
+    assert model == "ministral-14b-latest"
     assert conversation_route_spec(LLMCapability.VALIDATION)[0] == (
-        settings.CONVERSATION_VALIDATION_FALLBACK_PROVIDER,
-        settings.CONVERSATION_VALIDATION_FALLBACK_MODEL,
-    )
-    assert conversation_route_spec(LLMCapability.VALIDATION)[-1] == (
         settings.CONVERSATION_VALIDATION_PROVIDER,
         settings.CONVERSATION_VALIDATION_MODEL,
+    )
+    assert conversation_route_spec(LLMCapability.VALIDATION)[-1] == (
+        settings.CONVERSATION_VALIDATION_FALLBACK_PROVIDER,
+        settings.CONVERSATION_VALIDATION_FALLBACK_MODEL,
     )
 
 
@@ -173,9 +173,9 @@ def test_hard_validation_fallback_selects_krutrim_gpt_oss_120b():
     validation = router._cost_optimized_candidates(LLMCapability.VALIDATION)
     fallback = router._cost_optimized_candidates(LLMCapability.FALLBACK)
     assert [(item.provider.name, item.model) for item in validation] == [
-        ("krutrim", "gemma-4-31b-it"),
-        ("krutrim", "gpt-oss-120b"),
         ("mistral", "ministral-14b-latest"),
+        ("krutrim", "gpt-oss-120b"),
+        ("krutrim", "gemma-4-31b-it"),
     ]
     assert [(item.provider.name, item.model) for item in fallback] == [
         ("krutrim", "gemma-4-31b-it"),
@@ -217,8 +217,8 @@ def test_short_and_long_meeting_keep_role_based_routing():
         assert semantic_model == "zai-glm-5-3-flash"
         assert getattr(reasoning_provider, "name", None) == "mistral"
         assert reasoning_model == "zai-glm-5-3-flash"
-        assert getattr(synthesis_provider, "name", None) == "krutrim"
-        assert synthesis_model == "gpt-oss-120b"
+        assert getattr(synthesis_provider, "name", None) == "mistral"
+        assert synthesis_model == "zai-glm-5-3-flash"
 
 
 def test_canonical_task_note_schemas_unchanged():
@@ -277,12 +277,12 @@ def test_validator_failure_uses_gpt_oss_120b_not_obsolete_provider():
     parsed = asyncio.run(routed.generate_structured(_understanding_request(model), ConversationUnderstandingResponse))
     assert parsed.problems == ["Duplicate outlet appeared twice"]
     assert routed.last_successful_provider == "krutrim"
-    assert routed.last_successful_model == "gemma-4-31b-it"
+    assert routed.last_successful_model == "gpt-oss-120b"
     assert groq.calls == 0
     assert gemini.calls == 0
     assert sarvam.calls == 0
     assert krutrim.calls == 1
-    assert mistral.calls == 0
+    assert mistral.calls == 1
 
 
 def test_provider_error_is_not_valid_empty_extraction():
@@ -359,19 +359,30 @@ def test_unconfigured_krutrim_does_not_fall_back_to_free_models():
     assert names == ["krutrim", "mistral", "groq", "gemini"]
 
 
-def test_conversation_intelligence_order_includes_gemini():
+def test_conversation_intelligence_keeps_krutrim_after_mistral():
     router = _ci_router()
     expected = {
         LLMCapability.HIGH_ACCURACY_REASONING: ["mistral", "krutrim", "krutrim"],
         LLMCapability.SEMANTIC_EXTRACTION: ["mistral", "krutrim", "krutrim"],
         LLMCapability.SIMPLE_SUMMARY: ["mistral", "krutrim", "krutrim"],
-        LLMCapability.FINAL_SYNTHESIS: ["krutrim", "krutrim", "mistral"],
-        LLMCapability.VALIDATION: ["krutrim", "krutrim", "mistral"],
+        LLMCapability.FINAL_SYNTHESIS: ["mistral", "krutrim", "krutrim"],
+        LLMCapability.VALIDATION: ["mistral", "krutrim", "krutrim"],
         LLMCapability.FALLBACK: ["krutrim", "krutrim"],
     }
     for capability, names in expected.items():
         assert _candidate_names(router, capability) == names
     assert _candidate_names(router, LLMCapability.CHAT_ANSWER) == ["krutrim", "mistral", "groq", "gemini"]
+
+
+def test_legacy_krutrim_primary_and_general_routing_flag_do_not_override_meeting_policy(monkeypatch):
+    monkeypatch.setattr(settings, "CONVERSATION_SYNTHESIS_PROVIDER", "krutrim")
+    monkeypatch.setattr(settings, "CONVERSATION_SYNTHESIS_MODEL", "gpt-oss-120b")
+    monkeypatch.setattr(settings, "CONVERSATION_SEMANTIC_PROVIDER", "mistral")
+    monkeypatch.setattr(settings, "CONVERSATION_SEMANTIC_MODEL", "zai-glm-5-3-flash")
+    monkeypatch.setattr(settings, "LLM_ENABLE_COST_OPTIMIZED_ROUTING", False)
+    provider, model = _ci_router().route(LLMCapability.FINAL_SYNTHESIS)
+    assert provider.name == "mistral"
+    assert model == "zai-glm-5-3-flash"
 
 
 def test_conversation_understanding_schema_requires_string_arrays():

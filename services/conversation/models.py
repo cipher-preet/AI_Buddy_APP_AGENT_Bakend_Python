@@ -410,11 +410,27 @@ class ExtractionOutcome(str, Enum):
     SEMANTIC_INPUT_ASSEMBLY_FAILED = "SEMANTIC_INPUT_ASSEMBLY_FAILED"
 
 
+class MeetingSummaryItem(BaseModel):
+    title: str
+    body: str = ""
+    owner: str | None = None
+    dueDate: str | None = None
+    dueDateText: str | None = None
+    evidenceSequences: list[int] = Field(default_factory=list)
+
+
+class MeetingSummarySection(BaseModel):
+    title: str
+    kind: Literal["actions", "topic"]
+    items: list[MeetingSummaryItem] = Field(default_factory=list)
+
+
 class WindowExtractionResult(BaseModel):
     summary: str = ""
     narrative: str = ""
     topics: list[str] = Field(default_factory=list)
     importantFacts: list[str] = Field(default_factory=list)
+    sections: list[MeetingSummarySection] = Field(default_factory=list)
     semanticUnits: list[SemanticUnit] = Field(default_factory=list)
     atomicEvents: list[dict[str, Any]] = Field(default_factory=list)
     tasks: list[ExtractedTask] = Field(default_factory=list)
@@ -509,6 +525,7 @@ class ConversationSummaryDocument(BaseModel):
     summary: str
     topics: list[str] = Field(default_factory=list)
     importantFacts: list[str] = Field(default_factory=list)
+    sections: list[MeetingSummarySection] = Field(default_factory=list)
     decisions: list[str] = Field(default_factory=list)
     openQuestions: list[str] = Field(default_factory=list)
     blockers: list[str] = Field(default_factory=list)

@@ -40,6 +40,15 @@ async def generate_structured(
     meta: dict[str, Any] | None = None,
     forced: tuple[Any, str] | None = None,
 ) -> tuple[Any, Any, str]:
+    if isinstance(payload, dict):
+        payload = {
+            **payload,
+            "languagePolicy": (
+                "Use the language of the relevant discussion for titles, descriptions, and notes. "
+                "For mixed-language speech, preserve the terms the participants use, including names and product terms. "
+                "Keep quoted deadlines in the original wording. Translate prose only when an output language is explicitly requested."
+            ),
+        }
     current = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False, default=str)
     estimated = estimate_tokens(background) + estimate_tokens(current)
     started = time.perf_counter()

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import re
 from typing import Iterable
+from unicodedata import category
 
 from services.conversation.event_pipeline.textutil import stable_id
+from services.conversation.meeting_pipeline.harness import clean_inline
 from services.conversation.meeting_pipeline.flags import (
     extraction_window_max_tokens,
     extraction_window_overlap_ratio,
@@ -13,73 +14,54 @@ from services.conversation.meeting_pipeline.flags import (
 )
 from services.conversation.meeting_pipeline.schemas import ExtractionWindow, TranscriptTurn
 from services.conversation.transcript import estimate_tokens
-from services.conversation.windowing import useful_transcript_text
-
-
-_SPEAKER_PREFIX = re.compile(
-    r"^\[?\s*speaker[\s_:-]*(\d+)\s*\]?\s*[:\-]?\s*(.*)$",
-    re.IGNORECASE | re.DOTALL,
-)
 
 
 def turns_from_chunks(chunks: Iterable) -> list[TranscriptTurn]:
-    turns: list[TranscriptTurn] = []
-    seen: set[int] = set()
+    by_sequence: dict[int, TranscriptTurn] = {}
     for chunk in sorted(chunks, key=lambda item: int(getattr(item, "sequenceNumber", 0) or 0)):
         sequence = int(getattr(chunk, "sequenceNumber", 0) or 0)
-        if sequence in seen:
-            continue
-        seen.add(sequence)
-        raw = useful_transcript_text(chunk) if hasattr(chunk, "rawText") or hasattr(chunk, "normalizedText") else str(getattr(chunk, "raw_text", "") or "")
+        raw = str(getattr(chunk, "rawText", None) or getattr(chunk, "raw_text", None) or "").strip()
+        raw = raw or str(getattr(chunk, "normalizedText", None) or "").strip()
         speaker = str(getattr(chunk, "speaker", None) or "") or None
-        parsed_speaker, text = _parse_chunk_speakers(raw)
-        if parsed_speaker and not speaker:
-            speaker = parsed_speaker
-        turns.append(TranscriptTurn(sequence_id=sequence, speaker=speaker, raw_text=text or raw))
-    return turns
+        utterances = _structured_utterances(raw, getattr(chunk, "segments", None) or [])
+        if not raw:
+            raw = "\n".join(text for _, text in utterances)
+        old = by_sequence.get(sequence)
+        if old is None or (raw and not old.raw_text):
+            by_sequence[sequence] = TranscriptTurn(sequence_id=sequence, speaker=speaker, raw_text=raw, utterances=utterances)
+    return list(by_sequence.values())
 
 
-def split_speaker_label(text: str) -> tuple[str | None, str]:
-    value = (text or "").strip()
-    if not value:
-        return None, ""
-    match = _SPEAKER_PREFIX.match(value)
-    if not match or not (match.group(2) or "").strip():
-        return None, value
-    return f"Speaker {match.group(1)}", (match.group(2) or "").strip()
+def _structured_utterances(raw: str, segments: list[dict]) -> list[tuple[str | None, str]]:
+    utterances = []
+    for segment in segments:
+        text = str(segment.get("text") or "").strip()
+        if not text:
+            continue
+        label = str(segment.get("speakerLabel") or "").strip() or None
+        utterances.append((label, text))
+    joined = clean_inline(" ".join(text for _, text in utterances))
+    if not raw or clean_inline(raw) == joined:
+        return utterances
+    # Attach stored speaker metadata only when the utterances cover the whole chunk.
+    lines = [clean_inline(line) for line in raw.splitlines() if line.strip()]
+    if len(lines) != len(utterances):
+        return []
+    for line, (_, utterance) in zip(lines, utterances):
+        spoken = clean_inline(utterance)
+        prefix = line.removesuffix(spoken).rstrip()
+        if not line.endswith(spoken) or (prefix and prefix[-1] not in ":：]"):
+            return []
+    return utterances
 
 
-def _parse_chunk_speakers(raw: str) -> tuple[str | None, str]:
-    """One STT chunk may hold several diarized lines.
-
-    Single-speaker chunks drop the label (the turn carries it). Multi-speaker
-    chunks keep a per-line label so the extractor can tell who said what.
-    """
-    lines = [line.strip() for line in (raw or "").splitlines() if line.strip()]
-    if not lines:
-        return None, ""
-    parsed = [split_speaker_label(line) for line in lines]
-    speakers = {speaker for speaker, _ in parsed if speaker}
-    if len(speakers) <= 1:
-        speaker = next(iter(speakers), None)
-        return speaker, "\n".join(text for _, text in parsed if text)
-    rendered: list[str] = []
-    current: str | None = None
-    for speaker, text in parsed:
-        current = speaker or current
-        rendered.append(f"[{current}] {text}" if current else text)
-    return None, "\n".join(rendered)
-
-
-def format_window_line(turn: TranscriptTurn) -> str:
-    default = turn.speaker or "Speaker"
-    lines = [line.strip() for line in (turn.raw_text or "").splitlines() if line.strip()]
-    if not lines:
-        return f"[{turn.sequence_id}][{default}]"
-    rendered: list[str] = []
-    for line in lines:
-        speaker, text = split_speaker_label(line)
-        rendered.append(f"[{turn.sequence_id}][{speaker or default}] {text}".rstrip())
+def format_window_line(turn: TranscriptTurn, *, include_sequence: bool = True) -> str:
+    lines = turn.utterances or [(turn.speaker, line.strip()) for line in turn.raw_text.splitlines() if line.strip()]
+    rendered = []
+    for speaker, text in lines:
+        sequence = f"[{turn.sequence_id}]" if include_sequence else ""
+        label = f"[{speaker}]" if speaker else ""
+        rendered.append(f"{sequence}{label} {text}".lstrip())
     return "\n".join(rendered)
 
 
@@ -87,7 +69,8 @@ def useful_token_count(turn: TranscriptTurn) -> int:
     text = (turn.raw_text or "").strip()
     if not text:
         return 0
-    return estimate_tokens(format_window_line(turn))
+    formatted = format_window_line(turn)
+    return max(estimate_tokens(formatted), (len(formatted.encode("utf-8")) + 3) // 4)
 
 
 def build_extraction_windows(
@@ -160,13 +143,17 @@ def build_extraction_windows(
             flush()
         elif owned_exists and current_tokens >= target and current_tokens + tokens > target:
             flush()
-        if tokens > maximum and not current:
+        if tokens > maximum:
             fragments = _split_oversize_turn(turn, maximum)
             for fragment in fragments:
+                overlap = []
+                overlap_ids = set()
                 current = [fragment]
                 current_tokens = useful_token_count(fragment)
                 flush()
             continue
+        while current and current_tokens + tokens > maximum and current[0].sequence_id in overlap_ids:
+            current_tokens -= useful_token_count(current.pop(0))
         current.append(turn)
         current_tokens += tokens
 
@@ -224,21 +211,29 @@ def _tail_for_overlap(turns: list[TranscriptTurn], token_budget: int) -> list[Tr
 
 
 def _split_oversize_turn(turn: TranscriptTurn, max_tokens: int) -> list[TranscriptTurn]:
-    """Last-resort split of one extreme sequence. Evidence IDs stay the same."""
-    words = (turn.raw_text or "").split()
-    if len(words) <= 1:
-        return [turn]
+    """Split long turns even if the script does not use spaces between words."""
     fragments: list[TranscriptTurn] = []
-    current: list[str] = []
-    for word in words:
-        probe = TranscriptTurn(sequence_id=turn.sequence_id, speaker=turn.speaker, raw_text=" ".join([*current, word]))
-        if current and useful_token_count(probe) > max_tokens:
-            fragments.append(
-                TranscriptTurn(sequence_id=turn.sequence_id, speaker=turn.speaker, raw_text=" ".join(current))
-            )
-            current = [word]
-        else:
-            current.append(word)
-    if current:
-        fragments.append(TranscriptTurn(sequence_id=turn.sequence_id, speaker=turn.speaker, raw_text=" ".join(current)))
+    parts = turn.utterances or [(turn.speaker, line) for line in turn.raw_text.splitlines()]
+    for speaker, text in parts:
+        start = 0
+        while start < len(text):
+            low, high = start + 1, min(len(text), start + max_tokens * 8)
+            end = start + 1
+            while low <= high:
+                middle = (low + high) // 2
+                probe = TranscriptTurn(sequence_id=turn.sequence_id, speaker=speaker, raw_text=text[start:middle])
+                if useful_token_count(probe) <= max_tokens:
+                    end = middle
+                    low = middle + 1
+                else:
+                    high = middle - 1
+            if end < len(text):
+                boundary = next((i for i in range(end, (start + end) // 2, -1) if text[i - 1].isspace()), end)
+                end = boundary
+                while end > start + 1 and category(text[end]).startswith("M"):
+                    end -= 1
+            fragment = text[start:end].strip()
+            if fragment:
+                fragments.append(TranscriptTurn(sequence_id=turn.sequence_id, speaker=speaker, raw_text=fragment))
+            start = end
     return fragments or [turn]

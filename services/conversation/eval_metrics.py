@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field, fields
-from datetime import datetime, timezone
 from typing import Any, Iterable, Literal
 
 from services.conversation.meeting_pipeline.dates import normalize_supported_due_date
@@ -21,6 +20,7 @@ class GoldItem:
     dueDateText: str | None = None
     state: str | None = None
     reviewStatus: str | None = "REQUIRED"
+    dueDateResolved: str | None = None
 
 
 @dataclass(frozen=True)
@@ -32,6 +32,7 @@ class PredictedItem:
     dueDateText: str | None = None
     state: str | None = None
     artifactId: str | None = None
+    dueDateResolved: str | None = None
 
 
 @dataclass
@@ -99,6 +100,7 @@ def predicted_from_extraction(result) -> list[PredictedItem]:
                 evidenceSequences=_sequences_from_spans(task.evidence),
                 ownerText=task.ownerText,
                 dueDateText=task.dueDateText or task.dueDateResolved,
+                dueDateResolved=task.dueDateResolved,
                 state=_state_from_operation(getattr(task, "operation", None)),
                 artifactId=getattr(task, "artifactId", None),
             )
@@ -129,6 +131,7 @@ def predicted_from_artifacts(artifacts: Iterable[Any]) -> list[PredictedItem]:
                 evidenceSequences=_sequences_from_spans(getattr(artifact, "evidence", [])),
                 ownerText=getattr(artifact, "ownerText", None),
                 dueDateText=getattr(artifact, "dueDateText", None) or getattr(artifact, "dueDateResolved", None),
+                dueDateResolved=getattr(artifact, "dueDateResolved", None),
                 state=getattr(getattr(artifact, "status", None), "value", None),
                 artifactId=str(artifact.id),
             )
@@ -176,8 +179,13 @@ def score_case(
         pred = predicted_tasks[alignment.predicted_index]  # type: ignore[index]
         if gold.ownerText:
             owner_pairs.append(_names_match(gold.ownerText, pred.ownerText))
-        if gold.dueDateText:
-            deadline_pairs.append(_dates_match(gold.dueDateText, pred.dueDateText))
+        if gold.dueDateText or gold.dueDateResolved:
+            deadline_pairs.append(_dates_match(
+                gold.dueDateText or gold.dueDateResolved or "",
+                pred.dueDateText or pred.dueDateResolved,
+                gold_resolved=gold.dueDateResolved,
+                predicted_resolved=pred.dueDateResolved,
+            ))
         gold_seqs = set(gold.evidenceSequences)
         pred_seqs = set(pred.evidenceSequences)
         transcript_seqs = set(_sequences_in_transcript(case.get("transcript", ""))) or gold_seqs
@@ -510,21 +518,16 @@ def _names_match(gold: str, predicted: str | None) -> bool:
     return bool(gold_alias and pred_alias and gold_alias == pred_alias)
 
 
-_EVAL_MEETING_AT = datetime(2026, 8, 28, tzinfo=timezone.utc)
-
-
-def _dates_match(gold: str, predicted: str | None) -> bool:
+def _dates_match(
+    gold: str, predicted: str | None, *, gold_resolved: str | None = None, predicted_resolved: str | None = None,
+) -> bool:
     if not predicted:
         return False
-    if _fold(gold) == _fold(predicted) or _fold(gold) in _fold(predicted) or _fold(predicted) in _fold(gold):
-        return True
-    gold_iso = normalize_supported_due_date(gold, _EVAL_MEETING_AT)
-    pred_iso = normalize_supported_due_date(predicted, _EVAL_MEETING_AT)
-    if gold_iso and gold_iso == predicted.strip():
-        return True
-    if pred_iso and pred_iso == gold.strip():
-        return True
-    return bool(gold_iso and pred_iso and gold_iso == pred_iso)
+    gold_iso = normalize_supported_due_date(gold, gold_resolved)
+    pred_iso = normalize_supported_due_date(predicted, predicted_resolved)
+    if gold_iso and pred_iso:
+        return gold_iso == pred_iso
+    return _fold(gold) == _fold(predicted)
 
 
 def _states_match(gold: str, predicted: str | None) -> bool:

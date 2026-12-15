@@ -9,14 +9,19 @@ from typing import Any
 
 from services.conversation.fingerprints import note_fingerprint, task_fingerprint
 from services.conversation.meeting_pipeline.composer import compose_artifacts
-from services.conversation.meeting_pipeline.consolidator import GlobalArtifactConsolidator, recover_unpublished_notes
-from services.conversation.meeting_pipeline.dates import normalize_supported_due_date
+from services.conversation.meeting_pipeline.consolidator import (
+    GlobalArtifactConsolidator,
+    recover_rejected_note_points,
+    recover_unpublished_notes,
+)
+from services.conversation.meeting_pipeline.dates import normalize_supported_due_date, resolve_verified_deadlines
 from services.conversation.meeting_pipeline.extractor import MeetingCandidateExtractor
 from services.conversation.meeting_pipeline.flags import max_extraction_concurrency, outline_organizer_enabled
 from services.conversation.meeting_pipeline.harness import (
     artifact_confidence,
     normalize_priority,
     strip_internal_references,
+    text_key,
 )
 from services.conversation.meeting_pipeline.llm import bind_usage, reset_usage
 from services.conversation.meeting_pipeline.invariants import apply_invariant_gate
@@ -24,6 +29,8 @@ from services.conversation.meeting_pipeline.ledger import CandidateLedger
 from services.conversation.meeting_pipeline.observability import log_artifact, log_pipeline
 from services.conversation.meeting_pipeline.organizer import MeetingOutlineOrganizer
 from services.conversation.meeting_pipeline.schemas import (
+    ArtifactClaim,
+    CandidateKind,
     MeetingCandidate,
     MeetingPipelineResult,
     VerifiedArtifact,
@@ -38,15 +45,24 @@ from services.conversation.meeting_pipeline.verifier import ArtifactEvidenceVeri
 from services.conversation.meeting_pipeline.windows import (
     build_extraction_windows,
     covered_sequence_ids,
+    format_window_line,
     turns_from_chunks,
 )
-from services.conversation.models import EvidenceSpan, ExtractedNote, ExtractedTask, WindowExtractionResult
+from services.conversation.models import (
+    EvidenceSpan,
+    ExtractedNote,
+    ExtractedTask,
+    MeetingSummaryItem,
+    MeetingSummarySection,
+    WindowExtractionResult,
+)
+from services.conversation.transcript import estimate_tokens
 from services.llm.async_runtime import reraise_if_hard_runtime
 from services.llm.errors import provider_pressure
 from services.llm.router import LLMRouter
 
 
-PIPELINE_VERSION = "meeting-extract-compose-verify-v1"
+PIPELINE_VERSION = "meeting-extract-compose-verify-v3"
 _MAX_WINDOW_ATTEMPTS = 3
 # Floor for artifacts without verifier signals. Persistence uses verificationVerdict == SUPPORTED.
 COMPAT_CONFIDENCE = 0.5
@@ -71,7 +87,11 @@ async def run_meeting_pipeline(
     usage: list[dict[str, Any]] = []
     usage_token = bind_usage(usage)
     turns = turns_from_chunks(chunks)
-    sequence_text = {turn.sequence_id: turn.raw_text for turn in turns if (turn.raw_text or "").strip()}
+    spoken_lines = {turn.sequence_id: turn.raw_text for turn in turns if turn.raw_text.strip()}
+    sequence_text = {
+        turn.sequence_id: format_window_line(turn, include_sequence=False)
+        for turn in turns if turn.sequence_id in spoken_lines
+    }
     windows = build_extraction_windows(turns, conversation_id=conversation_id)
     extractor = extractor or MeetingCandidateExtractor(router)
     consolidator = consolidator or GlobalArtifactConsolidator(router)
@@ -131,7 +151,7 @@ async def run_meeting_pipeline(
                         }
                     )
 
-        claims, summary, topics = await consolidator.consolidate(ledger, sequence_text)
+        claims, _, _ = await consolidator.consolidate(ledger, sequence_text)
         consolidated_task_count = sum(1 for item in claims if item.kind == "task")
         consolidated_note_count = sum(1 for item in claims if item.kind == "note")
         # Recover unpublished intended work as Tasks before note recovery so ACTION
@@ -147,6 +167,7 @@ async def run_meeting_pipeline(
         claims = unique_task_claims(claims)
         claims, recovered_notes = recover_unpublished_notes(claims, ledger, set(sequence_text), discarded=discarded)
         claims, composition = compose_artifacts(claims, ledger, set(sequence_text))
+        claims = _carry_candidate_assignments(claims, ledger)
         outline: dict[str, int] = {}
         if organizer is not None:
             claims, outline = await organizer.organize(claims, sequence_text)
@@ -157,8 +178,36 @@ async def run_meeting_pipeline(
             sequence_text=sequence_text,
             conversation_id=conversation_id,
         )
+        late_claims = recover_rejected_note_points(accepted, rejected, ledger, set(sequence_text))
+        late_action_stats: dict[str, int] = {}
+        if task_eligibility is not None:
+            published_tasks = [ArtifactClaim.model_validate(item.model_dump()) for item in accepted if item.kind == "task"]
+            explicit_actions = CandidateLedger()
+            for candidate in ledger.candidates:
+                if candidate.kind == CandidateKind.ACTION and (candidate.owner or candidate.dueDate):
+                    explicit_actions.add(candidate)
+            recovered_tasks, late_action_stats = await recover_unpublished_actions(
+                published_tasks, explicit_actions, sequence_text, reviewer=task_eligibility, discarded=discarded,
+            )
+            late_claims.extend(_carry_candidate_assignments(recovered_tasks[len(published_tasks):], ledger))
+        if late_claims:
+            reviewed = await verifier.verify(late_claims, sequence_text, meeting_at=meeting_at)
+            recovered, still_rejected = apply_invariant_gate(
+                reviewed,
+                ledger=ledger,
+                sequence_text=sequence_text,
+                conversation_id=conversation_id,
+            )
+            claims.extend(late_claims)
+            verified.extend(reviewed)
+            accepted.extend(recovered)
+            rejected.extend(still_rejected)
+            recovered_notes += sum(item.kind == "note" for item in recovered)
+            action_recovery["recoveredTaskCount"] += sum(item.kind == "task" for item in recovered)
+        if callable(getattr(router, "route", None)):
+            accepted = await resolve_verified_deadlines(accepted, sequence_text, meeting_at, router)
         tasks = [
-            _to_task(item, conversation_id, space_id, sequence_text, meeting_at)
+            _to_task(item, conversation_id, space_id, sequence_text)
             for item in sorted(
                 (item for item in accepted if item.kind == "task"),
                 key=lambda item: (_PRIORITY_RANK.get(item.priority or "", 1), min(item.evidenceSequences or [0])),
@@ -171,9 +220,13 @@ async def run_meeting_pipeline(
                 key=lambda item: min(item.evidenceSequences or [0]),
             )
         ]
-        if not tasks and not notes:
+        topics = list(dict.fromkeys(item.topic for item in accepted if item.topic))
+        summary = _summary_from_notes(notes)
+        if not summary and tasks:
+            summary = "\n".join(f"- {task.title}" for task in tasks[:3])
+        if not tasks and not notes and not ledger.candidates:
             rescued_notes, rescued_summary = _notes_from_spoken_lines(
-                sequence_text,
+                spoken_lines,
                 conversation_id,
                 space_id,
             )
@@ -184,8 +237,6 @@ async def run_meeting_pipeline(
                     "Meeting transcript kept as notes:",
                     {"conversationId": conversation_id, "noteCount": len(notes)},
                 )
-        elif notes and not str(summary or "").strip():
-            summary = _summary_from_notes(notes)
         duration_ms = int((time.perf_counter() - started) * 1000)
         provider = consolidator.last_provider or extractor.last_provider
         model = consolidator.last_model or extractor.last_model
@@ -205,12 +256,15 @@ async def run_meeting_pipeline(
             "extraction_window_records": window_records,
             "emptyCandidateWindowRate": (useful_zero / len(windows)) if windows else 0.0,
             "usefulWindowsWithZeroCandidates": useful_zero,
+            "transcript_coverage_windows": sum(bool(record.get("coverageReviewed")) for record in window_records),
+            "transcript_coverage_additions": sum(int(record.get("coverageAdditions") or 0) for record in window_records),
             "total_candidate_count": len(ledger.candidates),
             "consolidated_task_count": consolidated_task_count,
             "consolidated_note_count": consolidated_note_count,
             "recovered_note_count": recovered_notes,
             "recovered_task_count": int(action_recovery.get("recoveredTaskCount") or 0),
             "pending_action_candidates": int(action_recovery.get("pendingActionCandidates") or 0),
+            "post_verification_pending_actions": late_action_stats.get("pendingActionCandidates", 0),
             "task_eligibility_reviewed": int(action_recovery.get("eligibilityReviewed") or 0),
             "task_eligibility_approved": int(action_recovery.get("eligibilityApproved") or 0),
             "task_eligibility_failed": int(action_recovery.get("eligibilityFailed") or 0),
@@ -259,7 +313,8 @@ async def run_meeting_pipeline(
             "task_eligibility_calls": eligibility_calls,
             "verifier_calls": verifier.calls,
             "repair_calls": getattr(verifier, "repair_calls", 0),
-            "model_calls": extractor.calls + consolidator.calls + eligibility_calls + organizer_calls + verifier.calls,
+            "model_calls": extractor.calls + consolidator.calls + eligibility_calls + organizer_calls + verifier.calls
+            + sum(item.get("stage") == "deadline_resolution" for item in usage_records),
             "transcript_sequence_count": len(sequence_text),
             "consolidator_cited_sequence_count": len(
                 {sequence for item in ledger.candidates for sequence in item.evidenceSequences}
@@ -307,7 +362,7 @@ async def run_meeting_pipeline(
             "artifactPipelineVersion": PIPELINE_VERSION,
             "pipelineMode": "meeting_pipeline",
             "eventSchemaVersion": "meeting-candidate-v1",
-            "promptVersion": "meeting-candidate-extractor-v1,meeting-artifact-consolidator-v1,meeting-artifact-coverage-v1,meeting-task-eligibility-v1,meeting-outline-organizer-v1,meeting-logistics-review-v1,meeting-evidence-verifier-v1",
+            "promptVersion": "meeting-candidate-extractor-v1,meeting-transcript-coverage-v1,meeting-artifact-consolidator-v1,meeting-artifact-coverage-v1,meeting-task-eligibility-v1,meeting-outline-organizer-v1,meeting-logistics-review-v1,meeting-evidence-verifier-v1,meeting-deadline-resolution-v1",
             "finalSynthesisInvoked": bool(ledger.candidates),
             "finalSynthesisVerdict": "PUBLISH" if tasks or notes else "NO_PUBLISHABLE_ARTIFACTS",
             "qualityAcceptedTaskCount": len(tasks),
@@ -337,10 +392,46 @@ async def run_meeting_pipeline(
 
 
 def to_window_result(result: MeetingPipelineResult) -> WindowExtractionResult:
+    sections: list[MeetingSummarySection] = []
+    if result.tasks:
+        sections.append(MeetingSummarySection(
+            title="Action items",
+            kind="actions",
+            items=[
+                MeetingSummaryItem(
+                    title=task.title,
+                    body=task.body,
+                    owner=task.ownerText,
+                    dueDate=task.dueDateResolved,
+                    dueDateText=task.dueDateText,
+                    evidenceSequences=sorted({span.sequenceStart for span in task.evidence}),
+                )
+                for task in result.tasks
+            ],
+        ))
+    topics: dict[str, MeetingSummarySection] = {}
+    for note in result.notes:
+        title = str(note.debug.get("topic") or note.title)
+        key = text_key(title)
+        if key not in topics:
+            topics[key] = MeetingSummarySection(title=title, kind="topic")
+        topics[key].items.append(MeetingSummaryItem(
+            title=note.title,
+            body=note.body,
+            evidenceSequences=sorted({span.sequenceStart for span in note.evidence}),
+        ))
+    sections.extend(topics.values())
     return WindowExtractionResult(
         summary=result.summary,
         topics=result.topics,
-        importantFacts=[item.meaning for item in result.candidates[:20]],
+        importantFacts=list(dict.fromkeys(
+            line.strip().removeprefix("- ")
+            for note in result.notes
+            if not note.debug.get("transcriptRescue")
+            for line in note.body.splitlines()
+            if line.strip()
+        ))[:20],
+        sections=sections,
         tasks=result.tasks,
         notes=result.notes,
         extractionDiagnostics=result.diagnostics,
@@ -403,18 +494,39 @@ def pending_error(errors: list[Exception | None], pending: list[int]) -> Excepti
     return RuntimeError("meeting extractor failed after retries")
 
 
+def _carry_candidate_assignments(claims: list[ArtifactClaim], ledger: CandidateLedger) -> list[ArtifactClaim]:
+    """Carry assignment evidence through composition before independent verification."""
+    by_id = ledger.by_id()
+    grounded = []
+    for claim in claims:
+        if claim.kind != "task" or (claim.owner and claim.dueDate):
+            grounded.append(claim)
+            continue
+        actions = [by_id[key] for key in claim.sourceCandidateIds if key in by_id and by_id[key].kind == CandidateKind.ACTION]
+        update: dict[str, Any] = {}
+        evidence = list(claim.evidenceSequences)
+        for field in ("owner", "dueDate"):
+            if getattr(claim, field):
+                continue
+            values = [(getattr(item, field), item.evidenceSequences) for item in actions if getattr(item, field)]
+            if len({value.casefold() for value, _ in values}) == 1:
+                update[field] = values[0][0]
+                evidence = list(dict.fromkeys([*evidence, *(sequence for _, ids in values for sequence in ids)]))
+        grounded.append(claim.model_copy(update={**update, "evidenceSequences": evidence}) if update else claim)
+    return grounded
+
+
 def _to_task(
     item: VerifiedArtifact,
     conversation_id: str,
     space_id: str,
     sequence_text: dict[int, str],
-    meeting_at: datetime | None = None,
 ) -> ExtractedTask:
     evidence = _evidence_spans(item.evidenceSequences, sequence_text)
-    resolved = normalize_supported_due_date(item.dueDate, meeting_at)
+    resolved = normalize_supported_due_date(item.dueDate, item.dueDateResolved)
     task = ExtractedTask(
-        title=strip_internal_references(item.title),
-        body=strip_internal_references(_task_body(item)),
+        title=strip_internal_references(item.title, item.sourceCandidateIds),
+        body=strip_internal_references(_task_body(item), item.sourceCandidateIds),
         operation="CREATE",
         ownerText=item.owner,
         dueDateText=item.dueDate,
@@ -455,10 +567,10 @@ def _notes_from_spoken_lines(
     lines: list[tuple[int, str]] = []
     for sequence in sorted(sequence_text):
         text = " ".join(str(sequence_text.get(sequence) or "").split())
-        if len(text.split()) < 8:
+        if not text or estimate_tokens(text) < 8:
             continue
         lines.append((int(sequence), text))
-    if sum(len(text.split()) for _, text in lines) < 40:
+    if sum(estimate_tokens(text) for _, text in lines) < 40:
         return [], ""
     notes: list[ExtractedNote] = []
     for sequence, text in lines[:8]:
@@ -472,7 +584,7 @@ def _notes_from_spoken_lines(
             evidence=[EvidenceSpan(sequenceStart=sequence, sequenceEnd=sequence, text=body[:240])],
             artifactId=f"note:transcript:{sequence}",
             sourceWindowId=None,
-            debug={"spaceId": space_id, "transcriptRescue": True},
+            debug={"spaceId": space_id, "transcriptRescue": True, "topic": "Transcript excerpts"},
         )
         note.fingerprint = note_fingerprint(space_id, note)
         notes.append(note)
@@ -480,23 +592,19 @@ def _notes_from_spoken_lines(
 
 
 def _summary_from_notes(notes: list[ExtractedNote]) -> str:
-    text = " ".join(
-        str(note.body or note.title or "").strip()
-        for note in notes[:3]
-        if note.body or note.title
-    )
-    text = " ".join(text.split())
-    if len(text) <= 500:
-        return text
-    shortened = text[:497].rsplit(" ", 1)[0]
-    return shortened or text[:497]
+    highlights: list[str] = []
+    for note in notes[:3]:
+        lines = (note.body or note.title).strip().splitlines()
+        if lines:
+            highlights.append(lines[0].strip().removeprefix("- "))
+    return "\n".join(f"- {line}" for line in dict.fromkeys(highlights) if line)
 
 
 def _to_note(item: VerifiedArtifact, conversation_id: str, space_id: str, sequence_text: dict[int, str]) -> ExtractedNote:
     evidence = _evidence_spans(item.evidenceSequences, sequence_text)
     note = ExtractedNote(
-        title=strip_internal_references(item.title),
-        body=strip_internal_references(item.body),
+        title=strip_internal_references(item.title, item.sourceCandidateIds),
+        body=strip_internal_references(item.body, item.sourceCandidateIds),
         confidence=_confidence(item),
         sourceConversationId=conversation_id,
         evidence=evidence,
@@ -521,7 +629,7 @@ def _task_body(item: VerifiedArtifact) -> str:
     criteria = (item.acceptanceCriteria or "").strip()
     if not criteria or criteria.casefold() in body.casefold():
         return body
-    return f"{body}\n\nExpected result: {criteria}" if body else f"Expected result: {criteria}"
+    return f"{body}\n\n- {criteria}" if body else criteria
 
 
 def _confidence(item: VerifiedArtifact) -> float:

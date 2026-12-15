@@ -50,6 +50,7 @@ class TranscriptTurn(BaseModel):
     sequence_id: int
     speaker: str | None = None
     raw_text: str = ""
+    utterances: list[tuple[str | None, str]] = Field(default_factory=list)
 
 
 class ExtractionWindow(BaseModel):
@@ -195,6 +196,7 @@ class VerifierItem(WireModel):
     verdict: VerifierVerdict
     unsupportedFields: list[str] = Field(default_factory=list)
     fieldSupport: VerifierFieldSupport
+    dueDateResolved: str | None = None
     reason: str = ""
 
     @model_validator(mode="after")
@@ -207,6 +209,15 @@ class VerifierItem(WireModel):
 
 class MeetingVerifierResponse(WireModel):
     items: list[VerifierItem] = Field(default_factory=list)
+
+
+class ResolvedDeadline(WireModel):
+    taskId: int
+    calendarDate: str | None = None
+
+
+class MeetingDeadlineResponse(WireModel):
+    items: list[ResolvedDeadline] = Field(default_factory=list)
 
 
 class MeetingArtifactRepairResponse(WireModel):
@@ -223,6 +234,7 @@ class VerifiedArtifact(BaseModel):
     body: str = ""
     owner: str | None = None
     dueDate: str | None = None
+    dueDateResolved: str | None = None
     priority: str | None = None
     acceptanceCriteria: str = ""
     topic: str | None = None

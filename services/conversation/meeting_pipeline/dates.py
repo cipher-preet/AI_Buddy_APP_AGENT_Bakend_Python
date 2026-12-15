@@ -1,67 +1,64 @@
-"""Deterministic relative-date normalization after the verifier supports dueDate.
+"""Validate the calendar date returned with a verified deadline."""
 
-Python must not decide whether a deadline was assigned. It only converts a
-verifier-supported temporal expression when the meeting timestamp makes one
-calendar date unambiguous.
-"""
+from datetime import date, datetime
 
-from __future__ import annotations
-
-import re
-from calendar import monthrange
-from datetime import datetime, timedelta
+from services.conversation.meeting_pipeline.llm import generate_structured
+from services.conversation.meeting_pipeline.schemas import MeetingDeadlineResponse, VerifiedArtifact
+from services.llm.async_runtime import reraise_if_hard_runtime
+from services.llm.router import LLMCapability, LLMRouter
 
 
-_WEEKDAYS = {
-    "monday": 0,
-    "tuesday": 1,
-    "wednesday": 2,
-    "thursday": 3,
-    "friday": 4,
-    "saturday": 5,
-    "sunday": 6,
-}
-
-
-def normalize_supported_due_date(text: str | None, meeting_at: datetime | None) -> str | None:
-    if not text or meeting_at is None:
+def normalize_supported_due_date(spoken: str | None, resolved: str | None) -> str | None:
+    if not spoken:
         return None
-    folded = " ".join(str(text).casefold().split())
-    if not folded:
-        return None
-    today = meeting_at.date()
-    if _is_today(folded):
-        return today.isoformat()
-    if _is_tomorrow(folded):
-        return (today + timedelta(days=1)).isoformat()
-    if "yesterday" in folded:
-        return (today - timedelta(days=1)).isoformat()
-    if "end of month" in folded or "end of the month" in folded:
-        last = monthrange(today.year, today.month)[1]
-        return today.replace(day=last).isoformat()
-    weekday = _weekday(folded)
-    if weekday is None:
-        return None
-    delta = (weekday - today.weekday()) % 7
-    if "next " in folded and delta == 0:
-        delta = 7
-    elif delta == 0 and "next " not in folded:
-        return today.isoformat()
-    return (today + timedelta(days=delta)).isoformat()
-
-
-def _is_today(folded: str) -> bool:
-    return folded in {"today", "tonight", "this evening", "aaj"} or "tonight" in folded
-
-
-def _is_tomorrow(folded: str) -> bool:
-    if folded in {"tomorrow", "kal", "कल"}:
-        return True
-    return bool(re.search(r"\b(tomorrow|kal)\b", folded)) or "कल" in folded
-
-
-def _weekday(folded: str) -> int | None:
-    for name, value in _WEEKDAYS.items():
-        if re.search(rf"\b{name}\b", folded):
+    for value in (spoken.strip(), (resolved or "").strip()):
+        try:
+            parsed = date.fromisoformat(value)
+        except ValueError:
+            continue
+        if parsed.isoformat() == value:
             return value
     return None
+
+
+async def resolve_verified_deadlines(
+    artifacts: list[VerifiedArtifact], sequence_text: dict[int, str], meeting_at: datetime | None, router: LLMRouter,
+) -> list[VerifiedArtifact]:
+    pending = {
+        index: item for index, item in enumerate(artifacts)
+        if item.kind == "task" and item.dueDate and item.fieldSupport.dueDate is True
+        and not normalize_supported_due_date(item.dueDate, item.dueDateResolved)
+    }
+    updated = list(artifacts)
+    indexes = list(pending)
+    batch_size = 12
+    for offset in range(0, len(indexes), batch_size):
+        batch = indexes[offset:offset + batch_size]
+        payload = {
+            "referenceTimestamp": meeting_at.isoformat() if meeting_at else None,
+            "referenceDate": meeting_at.date().isoformat() if meeting_at else None,
+            "tasks": [
+                {
+                    "taskId": index,
+                    "deadlineWording": pending[index].dueDate,
+                    "evidence": [sequence_text[sequence] for sequence in pending[index].evidenceSequences if sequence in sequence_text],
+                }
+                for index in batch
+            ],
+        }
+        try:
+            response, _, _ = await generate_structured(
+                router, LLMCapability.VALIDATION, "meeting-deadline-resolution-v1", MeetingDeadlineResponse,
+                payload, stage="deadline_resolution",
+            )
+        except Exception as error:
+            reraise_if_hard_runtime(error)
+            continue
+        returned: dict[int, list[str | None]] = {}
+        for row in response.items:
+            returned.setdefault(row.taskId, []).append(row.calendarDate)
+        for index in batch:
+            values = returned.get(index, [])
+            if len(values) == 1 and (resolved := normalize_supported_due_date(pending[index].dueDate, values[0])):
+                updated[index] = pending[index].model_copy(update={"dueDateResolved": resolved})
+    return updated

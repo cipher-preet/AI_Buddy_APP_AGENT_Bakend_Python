@@ -51,6 +51,7 @@ WIRE_REQUIRED_COLLECTIONS = {
     "FinalSynthesisLLMResponse": ("tasks", "notes"),
     "MeetingCandidateExtractorResponse": ("candidates",),
     "MeetingVerifierResponse": ("items",),
+    "MeetingDeadlineResponse": ("items",),
 }
 
 _INSTANCE_KEYS = {

@@ -183,8 +183,10 @@ def test_eval_dates_match_relative_and_resolved_iso():
     from services.conversation.eval_metrics import _dates_match
 
     assert _dates_match("tomorrow", "tomorrow")
-    assert _dates_match("tomorrow", "2026-08-29")
-    assert _dates_match("Friday", "2026-08-28")
+    assert _dates_match("明日", "2026-08-29", gold_resolved="2026-08-29")
+    assert _dates_match("2026-08-28", "viernes", predicted_resolved="2026-08-28")
+    assert not _dates_match("明日", "2026-08-29")
+    assert not _dates_match("mañana", "mañana", gold_resolved="2026-08-29", predicted_resolved="2026-08-30")
 
 
 def test_meaning_retention_counts_requirements_inside_task_description():

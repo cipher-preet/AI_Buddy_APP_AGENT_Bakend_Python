@@ -34,7 +34,8 @@ def overlap_token_budget() -> int:
 
 
 def useful_transcript_text(chunk: TranscriptChunkDocument) -> str:
-    return (chunk.normalizedText or chunk.rawText or "").strip()
+    normalized = (chunk.normalizedText or "").strip()
+    return normalized or (chunk.rawText or "").strip()
 
 
 def is_useful_chunk(chunk: TranscriptChunkDocument) -> bool:

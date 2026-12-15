@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import Any
 
 from services.conversation.event_pipeline.textutil import stable_id
-from services.conversation.meeting_pipeline.flags import output_language
 from services.conversation.meeting_pipeline.harness import normalize_topic
 from services.conversation.meeting_pipeline.llm import generate_structured
 from services.conversation.meeting_pipeline.schemas import (
@@ -18,9 +17,8 @@ from services.llm.errors import provider_pressure
 from services.llm.fallback import FallbackLLMProvider
 from services.llm.router import LLMCapability, LLMRouter
 
-# A real window that the first model leaves empty is asked of the next model.
-# Short greetings stay empty without a second call.
-_STRONG_RETRY_TOKENS = 40
+# Try another provider for empty answers only when the window contains substantial speech.
+_EMPTY_RESULT_RETRY_TOKENS = 40
 
 _PROMPT_VERSION = "meeting-candidate-extractor-v1"
 
@@ -46,8 +44,8 @@ class MeetingCandidateExtractor:
             "windowIndex": window.window_index,
             "sequenceStart": window.sequence_start,
             "sequenceEnd": window.sequence_end,
+            "ownedSequenceIds": window.owned_sequence_ids,
             "transcript": window.text,
-            "outputLanguage": output_language(),
             "extractionContract": {
                 "meaning": "Complete standalone sentence a later reader can understand without the transcript.",
                 "subject": "Name the concrete subject (feature, module, rule, document, person's deliverable). Never write 'Speaker N said/will'; speakers are diarization labels, not people.",
@@ -57,7 +55,7 @@ class MeetingCandidateExtractor:
                 "openVsDecided": "Unresolved debate or options still being weighed is QUESTION (state the options). A settled choice is DECISION.",
                 "split": "A turn that both commits to work and explains how/why/what to include is several candidates, not one ACTION.",
                 "recall": "Missing a real commitment, requirement, decision, or important fact is worse than extracting it twice.",
-                "action": "Intended work is ACTION in any language. Do not require English or a specific verb form.",
+                "action": "Judge intended work from meaning across languages and scripts.",
                 "skip": "Do not emit greetings, phone-call chatter, screen/navigation narration, comprehension checks, or fragments whose object cannot be identified.",
             },
         }
@@ -70,18 +68,43 @@ class MeetingCandidateExtractor:
             stage="extractor",
             meta={"windowId": window.window_id},
         )
-        if _needs_strong_retry(response, window):
-            recovered = await self._ask_strong_fallback(window, payload, str(model or ""))
-            if recovered is not None:
-                response, provider, model = recovered
+        raw_items = list(response.candidates or [])
+        usable = [item for item in raw_items if item.meaning.strip() and _exact_sequences(item.evidenceSequences, allowed)]
+        reviewed = bool(window.text.strip())
+        recovered_count = 0
+        if reviewed:
+            self.calls += 1
+            review, _, review_model = await generate_structured(
+                self.router,
+                LLMCapability.SEMANTIC_EXTRACTION,
+                "meeting-transcript-coverage-v1",
+                MeetingCandidateExtractorResponse,
+                {
+                    **payload,
+                    "alreadyExtracted": [item.model_dump(mode="json", exclude={"candidateId"}) for item in usable],
+                },
+                stage="transcript_coverage",
+                meta={"windowId": window.window_id},
+            )
+            owned = set(window.owned_sequence_ids or window.sequence_ids)
+            additions = [
+                item for item in review.candidates
+                if item.meaning.strip() and _exact_sequences(item.evidenceSequences, owned)
+            ]
+            recovered_count = len(additions)
+            raw_items.extend(additions)
+            if window.token_count >= _EMPTY_RESULT_RETRY_TOKENS and not (usable or recovered_count):
+                recovered = await self._ask_strong_fallback(window, payload, str(review_model or model or ""))
+                if recovered is not None:
+                    response, provider, model = recovered
+                    raw_items.extend(response.candidates)
         self.last_provider = str(getattr(provider, "name", None) or provider or "unknown")
         self.last_model = str(model or "unknown")
         diagnostics = getattr(provider, "last_structured_diagnostics", None) or {}
-        raw_items = list(response.candidates or [])
         candidates: list[MeetingCandidate] = []
         dropped_empty_meaning = 0
         dropped_no_evidence = 0
-        seen: set[str] = set()
+        seen: set[tuple] = set()
         parsed: list[dict[str, Any]] = []
         for index, item in enumerate(raw_items):
             meaning = " ".join(str(item.meaning or "").split())
@@ -103,6 +126,10 @@ class MeetingCandidateExtractor:
             kind = item.kind if isinstance(item.kind, CandidateKind) else CandidateKind.FACT
             owner = _optional_text(item.owner)
             due = _optional_text(item.dueDate)
+            key = (kind, meaning.casefold(), (owner or "").casefold(), (due or "").casefold(), tuple(sorted(evidence)))
+            if key in seen:
+                continue
+            seen.add(key)
             candidate_id = stable_id(
                 "c",
                 conversation_id,
@@ -112,9 +139,6 @@ class MeetingCandidateExtractor:
                 ",".join(str(sequence) for sequence in evidence),
                 index,
             )
-            if candidate_id in seen:
-                continue
-            seen.add(candidate_id)
             candidates.append(
                 MeetingCandidate(
                     candidateId=candidate_id,
@@ -143,6 +167,8 @@ class MeetingCandidateExtractor:
             "rawModelResponse": diagnostics.get("rawContent"),
             "parsedResponse": parsed,
             "candidateCount": len(candidates),
+            "coverageReviewed": reviewed,
+            "coverageAdditions": recovered_count,
             "rawCandidateCount": len(raw_items),
             "droppedEmptyMeaning": dropped_empty_meaning,
             "droppedNoEvidence": dropped_no_evidence,
@@ -177,6 +203,7 @@ class MeetingCandidateExtractor:
         last_error: Exception | None = None
         answered = False
         for item in later:
+            self.calls += 1
             single = FallbackLLMProvider(getattr(item.provider, "name", "krutrim"), [item])
             try:
                 response, provider, model = await generate_structured(
@@ -197,17 +224,14 @@ class MeetingCandidateExtractor:
                 )
                 continue
             answered = True
-            if list(getattr(response, "candidates", None) or []):
+            if any(
+                row.meaning.strip() and _exact_sequences(row.evidenceSequences, set(window.sequence_ids))
+                for row in response.candidates
+            ):
                 return (response, provider, model)
         if last_error is not None and not answered and provider_pressure(last_error):
             raise last_error
         return None
-
-
-def _needs_strong_retry(response, window: ExtractionWindow) -> bool:
-    if list(getattr(response, "candidates", None) or []):
-        return False
-    return window.token_count >= _STRONG_RETRY_TOKENS and bool((window.text or "").strip())
 
 
 def _later_models(router, used_model: str):

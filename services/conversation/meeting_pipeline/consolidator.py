@@ -5,13 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 
-from services.conversation.event_pipeline.textutil import token_jaccard
 from services.conversation.meeting_pipeline.flags import (
     consolidation_max_candidates,
     consolidation_partition_tokens,
     coverage_batch_candidates,
     max_extraction_concurrency,
-    output_language,
 )
 from services.conversation.meeting_pipeline.harness import (
     CandidateAliases,
@@ -20,7 +18,7 @@ from services.conversation.meeting_pipeline.harness import (
     normalize_priority,
     normalize_topic,
     same_topic,
-    strip_internal_references,
+    text_key,
     topic_key,
 )
 from services.conversation.meeting_pipeline.ledger import CandidateLedger
@@ -49,8 +47,6 @@ _NOTE_KINDS = frozenset(
         CandidateKind.QUESTION,
     }
 )
-_TITLE_PARAPHRASE = 0.72
-_NOTE_PARAPHRASE = 0.55
 
 _WRITING_CONTRACT = {
     "taskTitle": "Imperative, specific deliverable (verb + object), e.g. 'Add configurable X to Y'. Not a topic label, not 'Speaker will...'.",
@@ -58,13 +54,14 @@ _WRITING_CONTRACT = {
     "acceptanceCriteria": "One sentence: the observable result that proves the task is done.",
     "priority": "High | Medium | Low, judged from this meeting: High = core to the meeting's main objective, blocking, correctness of core logic, or stated urgent; Medium = needed but secondary; Low = explicitly deferred/later/nice-to-have.",
     "noteTitle": "Specific topic name (the subject), not a sentence about a speaker.",
-    "noteBody": "Lead sentence, then '- ' bullet lines with every grounded rule, field, option, value, example, and flow (use 'â†’' for sequences). Mark unresolved items 'Open decision:' and tentative ones 'Tentative:'.",
+    "noteBody": "Lead sentence, then '- ' bullet lines with grounded rules, fields, options, values, examples, and flows. Describe unresolved or tentative points in the language of the discussion.",
     "rules": [
         "Do not invent owners, dates, numbers, or facts.",
         "Speaker N labels are diarization, never owners or note subjects.",
         "One note per topic; merge every candidate about the same topic into it.",
         "Do not fold every non-action meaning into a task and return notes=[].",
         "Do not return tasks=[] when the meeting implies real work.",
+        "Keep unresolved choices and tentative suggestions in notes unless participants agree to a concrete follow-up.",
         "Do not publish two tasks for the same work. Merge paraphrases.",
         "List noise candidate IDs in discardedCandidateIds.",
         "Missing a real independent action, decision, rule, or requirement is worse than a near-duplicate.",
@@ -143,7 +140,7 @@ class GlobalArtifactConsolidator:
             if candidate.candidateId not in cited and candidate.candidateId not in self.last_discarded_ids
         ]
         self.coverage_uncovered = len(uncovered)
-        if not uncovered or not artifacts:
+        if not uncovered:
             return artifacts
         updated = list(artifacts)
         batch = coverage_batch_candidates()
@@ -170,7 +167,6 @@ class GlobalArtifactConsolidator:
         aliases = CandidateAliases(uncovered)
         artifact_ids = {f"A{position + 1}": position for position in range(len(artifacts))}
         payload = {
-            "outputLanguage": output_language(),
             "existingArtifacts": [
                 {
                     "artifactId": artifact_id,
@@ -204,15 +200,20 @@ class GlobalArtifactConsolidator:
             sources = [cid for cid in aliases.resolve_many(attachment.candidateIds) if cid not in attached]
             if position is None or not sources:
                 continue
-            updated[position] = _attach(updated[position], sources, attachment.addition, ledger, meeting_sequences)
+            updated[position] = _attach(updated[position], sources, aliases.clean_text(attachment.addition), ledger, meeting_sequences)
             attached.update(sources)
         prefix = f"cov{offset}:"
         for index, item in enumerate(response.tasks or []):
+            item.title = aliases.clean_text(item.title)
+            item.description = aliases.clean_text(item.description)
+            item.acceptanceCriteria = aliases.clean_text(item.acceptanceCriteria)
             item.sourceCandidateIds = aliases.resolve_many(item.sourceCandidateIds, item.evidenceSequences)
             claim = _task_claim(item, index, known_ids, ledger, meeting_sequences, prefix=prefix)
             if claim is not None:
                 updated.append(claim)
         for index, item in enumerate(response.notes or []):
+            item.title = aliases.clean_text(item.title)
+            item.body = aliases.clean_text(item.body)
             item.sourceCandidateIds = aliases.resolve_many(item.sourceCandidateIds, item.evidenceSequences)
             claim = _note_claim(item, index, known_ids, ledger, meeting_sequences, prefix=prefix)
             if claim is not None:
@@ -277,7 +278,6 @@ class GlobalArtifactConsolidator:
         self.calls += 1
         aliases = CandidateAliases(candidates)
         payload = {
-            "outputLanguage": output_language(),
             "partition": {"index": index, "total": total} if total > 1 else None,
             "candidates": [_candidate_payload(item, aliases.alias(item.candidateId)) for item in candidates],
             "citedTranscript": _cited_lines(candidates, sequence_text),
@@ -295,6 +295,12 @@ class GlobalArtifactConsolidator:
         self.last_provider = str(getattr(provider, "name", None) or provider or "unknown")
         self.last_model = str(model or "unknown")
         for item in [*(response.tasks or []), *(response.notes or [])]:
+            item.title = aliases.clean_text(item.title)
+            if hasattr(item, "description"):
+                item.description = aliases.clean_text(item.description)
+                item.acceptanceCriteria = aliases.clean_text(item.acceptanceCriteria)
+            else:
+                item.body = aliases.clean_text(item.body)
             item.sourceCandidateIds = aliases.resolve_many(item.sourceCandidateIds, item.evidenceSequences)
         response.discardedCandidateIds = aliases.resolve_many(response.discardedCandidateIds)
         self.unresolved_ids += aliases.unresolved
@@ -489,11 +495,11 @@ def _attach(
     ledger: CandidateLedger,
     meeting_sequences: set[int],
 ) -> ArtifactClaim:
-    text = strip_internal_references(clean_multiline(addition))
+    text = clean_multiline(addition)
     body = clean_multiline(artifact.body)
     if text and text.casefold() not in body.casefold():
         if artifact.kind == "note":
-            lines = [line if line.startswith(("- ", "Open decision:", "Tentative:", "Deferred:")) else f"- {line}" for line in text.splitlines() if line]
+            lines = [f"- {line.removeprefix('- ')}" for line in text.splitlines() if line]
             body = "\n".join([body, *lines]) if body else "\n".join(lines)
         else:
             body = f"{body} {clean_inline(text)}".strip()
@@ -517,12 +523,15 @@ def _task_claim(
     *,
     prefix: str = "",
 ) -> ArtifactClaim | None:
-    title = strip_internal_references(clean_inline(item.title))
-    body = strip_internal_references(clean_multiline(item.description))
+    title = clean_inline(item.title)
+    body = clean_multiline(item.description)
     if not title:
         return None
     source_ids = [str(value) for value in (item.sourceCandidateIds or []) if str(value) in known_ids]
     if not source_ids:
+        return None
+    candidates = ledger.by_id()
+    if all(candidates[source_id].kind in {CandidateKind.QUESTION, CandidateKind.IDEA} for source_id in source_ids):
         return None
     evidence = _clip_evidence(item.evidenceSequences, source_ids, ledger, meeting_sequences)
     if not evidence:
@@ -535,7 +544,7 @@ def _task_claim(
         owner=_optional_text(item.owner),
         dueDate=_optional_text(item.dueDate),
         priority=normalize_priority(getattr(item, "priority", None)),
-        acceptanceCriteria=strip_internal_references(clean_inline(getattr(item, "acceptanceCriteria", ""))),
+        acceptanceCriteria=clean_inline(getattr(item, "acceptanceCriteria", "")),
         topic=normalize_topic(getattr(item, "topic", None)) or _dominant_topic(source_ids, ledger),
         sourceCandidateIds=source_ids,
         evidenceSequences=evidence,
@@ -551,8 +560,8 @@ def _note_claim(
     *,
     prefix: str = "",
 ) -> ArtifactClaim | None:
-    title = strip_internal_references(clean_inline(item.title))
-    body = strip_internal_references(clean_multiline(item.body)) or title
+    title = clean_inline(item.title)
+    body = clean_multiline(item.body) or title
     if not title or not body:
         return None
     source_ids = [str(value) for value in (item.sourceCandidateIds or []) if str(value) in known_ids]
@@ -613,6 +622,25 @@ def _note_from_candidate(
     )
 
 
+def recover_rejected_note_points(accepted, rejected, ledger: CandidateLedger, meeting_sequences: set[int]) -> list[ArtifactClaim]:
+    """Retry individual points when a combined note failed verification."""
+    published = {candidate_id for item in accepted for candidate_id in item.sourceCandidateIds}
+    pending = {
+        candidate_id
+        for item in rejected
+        if item.kind == "note" and len(item.sourceCandidateIds) > 1
+        for candidate_id in item.sourceCandidateIds
+        if candidate_id not in published
+    }
+    recovered = []
+    for offset, candidate in enumerate(ledger.candidates):
+        if candidate.candidateId in pending and _is_note_kind(candidate):
+            claim = _note_from_candidate(candidate, offset, ledger, meeting_sequences)
+            if claim is not None:
+                recovered.append(claim.model_copy(update={"artifactKey": f"note:point:{candidate.candidateId}"}))
+    return recovered
+
+
 def _clip_evidence(values, source_ids: list[str], ledger: CandidateLedger, meeting_sequences: set[int]) -> list[int]:
     if not source_ids:
         return []
@@ -649,9 +677,9 @@ def _supporting_candidates_from_tasks(
         cited = [index[candidate_id] for candidate_id in item.sourceCandidateIds if candidate_id in index]
         if len(cited) < 2:
             continue
-        primary = max(cited, key=lambda candidate: token_jaccard(candidate.meaning, item.title))
+        anchor = next((candidate.candidateId for candidate in cited if text_key(candidate.meaning) == text_key(item.title)), None)
         for candidate in cited:
-            if candidate.candidateId == primary.candidateId:
+            if candidate.candidateId == anchor or (anchor is None and not _is_note_kind(candidate)):
                 continue
             if candidate.candidateId in cited_by_notes or candidate.candidateId in seen:
                 continue
@@ -661,15 +689,10 @@ def _supporting_candidates_from_tasks(
 
 
 def _memory_already_published(meaning: str, artifacts: list[ArtifactClaim]) -> bool:
+    key = text_key(meaning)
     for item in artifacts:
-        if item.kind == "task":
-            if token_jaccard(meaning, item.title) >= _TITLE_PARAPHRASE:
-                return True
-            continue
-        blob = f"{item.title} {item.body}".strip()
-        if token_jaccard(meaning, item.title) >= _TITLE_PARAPHRASE or token_jaccard(meaning, blob) >= _NOTE_PARAPHRASE:
-            return True
-        if clean_inline(meaning).casefold() in clean_inline(item.body).casefold():
+        lines = [item.title, *(line.removeprefix("- ") for line in item.body.splitlines())]
+        if any(key == text_key(line) for line in lines):
             return True
     return False
 

@@ -47,16 +47,19 @@ class LLMRouter:
         self.providers = providers
 
     def route(self, capability: LLMCapability) -> tuple[LLMProvider, str]:
+        if uses_conversation_intelligence_policy(capability):
+            candidates = self._conversation_role_candidates(capability)
+            if candidates:
+                primary = candidates[0]
+                return FallbackLLMProvider(primary.provider.name, candidates), primary.model
+            provider_name, model = conversation_route_spec(capability)[0]
+            return self.providers.get(provider_name) or NotConfiguredProvider(provider_name), model
+
         if settings.LLM_ENABLE_COST_OPTIMIZED_ROUTING:
             candidates = self._cost_optimized_candidates(capability)
             if candidates:
                 primary = candidates[0]
                 return FallbackLLMProvider(primary.provider.name, candidates), primary.model
-            if uses_conversation_intelligence_policy(capability):
-                spec = conversation_route_spec(capability)
-                provider_name, model = spec[0]
-                provider = self.providers.get(provider_name) or NotConfiguredProvider(provider_name)
-                return provider, model
 
         provider_name = settings.LLM_DEFAULT_PROVIDER
         model = settings.LLM_DEFAULT_MODEL

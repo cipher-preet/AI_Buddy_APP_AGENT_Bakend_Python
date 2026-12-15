@@ -150,6 +150,10 @@ class ConversationProcessingWorkflow:
             if await self._finish_silent_meeting(conversation, run):
                 return
 
+            if meeting_pipeline_enabled():
+                await self._run_short_session_finalization(conversation, run, [])
+                return
+
             chunks = await self.repository.list_transcript_chunks(conversation_id)
             assembled = assemble_transcript(chunks)
             context = await load_space_context(self.repository, conversation.userId, conversation.spaceId)
@@ -810,13 +814,14 @@ class ConversationProcessingWorkflow:
             summary=result.summary or result.narrative,
             topics=result.topics,
             importantFacts=result.importantFacts,
+            sections=result.sections,
             decisions=[decision.title for decision in result.decisions],
             openQuestions=result.openQuestions,
             blockers=[issue.title for issue in result.issues if issue.kind in {"blocker", "risk"}],
             processingVersion=conversation.processingVersion,
             modelProvider=provider,
             modelName=model,
-            promptVersion="final-synthesis-v1",
+            promptVersion=str(result.extractionDiagnostics.get("pipelineVersion") or "final-synthesis-v1"),
         )
         previous_memory = await self.repository.get_space_memory(
             conversation.userId,
@@ -1299,7 +1304,11 @@ def _compact_items(items: list[dict]) -> list[dict]:
 
 
 def meeting_recording_has_speech(chunks) -> bool:
-    return any(is_useful_chunk(chunk) for chunk in chunks)
+    return any(
+        is_useful_chunk(chunk)
+        or any(str(segment.get("text") or "").strip() for segment in (getattr(chunk, "segments", None) or []))
+        for chunk in chunks
+    )
 
 
 def utc_ms() -> int:

@@ -4,7 +4,7 @@ A first pass already published `existingArtifacts` (each with an `artifactId` li
 
 Account for EVERY uncovered candidate exactly once, choosing one of:
 
-1. ATTACH — the candidate adds detail to an existing artifact on the same subject (a rule, value, example, sub-requirement, open point, or constraint of that note/task). Return an attachment with the artifactId, the candidate IDs, and `addition`: the new grounded information written in the payload's `outputLanguage`, as one or more short lines. For notes, use `- ` bullet lines (use `Open decision:` / `Tentative:` / `Deferred:` prefixes when appropriate). For tasks, one or two sentences that extend the description. Leave `addition` empty only if the artifact already states it.
+1. ATTACH — the candidate adds detail to an existing artifact on the same subject. Return the artifactId, the candidate IDs, and short grounded lines in the language of that discussion. For notes, use `- ` bullet lines and describe any uncertainty or deferral in that language. Leave `addition` empty only if the artifact already states the detail.
    Prefer ATTACH whenever a matching subject exists: a sub-part of an existing task's deliverable is an attachment, not a new task.
 2. NEW — the candidate is a genuinely new subject: publish a new note (topic-level, lead sentence plus `- ` bullets) and/or a new task, following the writingContract. Group all uncovered candidates on the same new subject into one artifact. Only publish a new task for an independently deliverable unit of work.
 3. DISCARD — the candidate is noise (greetings, phone chatter, screen narration, comprehension checks, unrecoverable fragments, in-meeting micro-logistics) or adds nothing. List it in `discardedCandidateIds`.

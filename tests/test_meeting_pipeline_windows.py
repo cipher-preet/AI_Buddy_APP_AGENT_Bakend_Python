@@ -35,6 +35,24 @@ def test_short_transcript_is_one_window():
     assert windows[0].overlap_sequence_ids == []
 
 
+def test_named_speaker_metadata_is_used_with_original_transcript_words():
+    chunk = _chunk(4, "I will send Devon the credentials by 5 pm today.", speaker=0)
+    chunk.normalizedText = "I'll send the credentials."
+    chunk.segments = [{"speakerLabel": "Mara", "text": "I will send Devon the credentials by 5 pm today."}]
+    turn, = turns_from_chunks([chunk])
+    assert format_window_line(turn) == "[4][Mara] I will send Devon the credentials by 5 pm today."
+
+
+def test_oversized_turn_is_split_after_overlap_without_losing_words():
+    words = [f"body{index}" for index in range(100)]
+    turns = _turns((0, "Opening sentence"), (1, " ".join(words)), (2, "Closing sentence"))
+    windows = build_extraction_windows(turns, target_tokens=35, max_tokens=50, overlap_ratio=0.1)
+    fragments = [window for window in windows if 1 in window.owned_sequence_ids]
+    assert len(fragments) > 1
+    assert all(window.token_count <= 50 for window in fragments)
+    assert " ".join(window.text.split("] ", 1)[-1] for window in fragments).split() == words
+
+
 def test_long_transcript_makes_multiple_overlapping_windows():
     turns = _turns(*[(index, f"Useful speech block {index} " + ("word " * 40)) for index in range(40)])
     windows = build_extraction_windows(turns, conversation_id="long", target_tokens=80, max_tokens=120, overlap_ratio=0.15)
@@ -73,6 +91,36 @@ def test_very_large_single_sequence_is_handled():
     assert windows
     assert all(9 in window.sequence_ids for window in windows)
     assert covered_sequence_ids(windows) == [9]
+
+
+def test_unspaced_multilingual_turn_stays_within_budget_and_keeps_its_tail():
+    text = "田中さんが資料を送ります。" * 100 + "最終期限は明日です。"
+    windows = build_extraction_windows(_turns((7, text)), target_tokens=50, max_tokens=80)
+    assert len(windows) > 1
+    assert all(window.token_count <= 80 for window in windows)
+    assert "".join(window.text.partition("] ")[2] for window in windows) == text
+
+
+def test_structured_speaker_names_preserve_multiple_scripts_and_no_text_is_lost():
+    chunk = _chunk(2, "資料を送ります。\nسأرسل القائمة غدًا.")
+    chunk.segments = [
+        {"text": "資料を送ります。", "speakerLabel": "田中"},
+        {"text": "سأرسل القائمة غدًا.", "speakerLabel": "ليلى"},
+    ]
+    turn, = turns_from_chunks([chunk])
+    assert format_window_line(turn).splitlines() == ["[2][田中] 資料を送ります。", "[2][ليلى] سأرسل القائمة غدًا."]
+    chunk.segments.pop()
+    turn, = turns_from_chunks([chunk])
+    assert "سأرسل القائمة غدًا." in format_window_line(turn)
+    assert "[田中]" not in format_window_line(turn)
+
+
+def test_segment_only_recording_replaces_empty_duplicate_sequence():
+    empty = _chunk(1, "")
+    complete = _chunk(1, "")
+    complete.segments = [{"text": "次回の会議で確認します。", "speakerLabel": "玲奈"}]
+    turn, = turns_from_chunks([empty, complete])
+    assert format_window_line(turn) == "[1][玲奈] 次回の会議で確認します。"
 
 
 def test_turns_from_chunks_skip_empty_text_but_keep_order():
@@ -129,7 +177,7 @@ def test_tail_position_commitments_remain_in_window_input():
 
 def test_overlap_is_input_context_not_owned_evidence():
     turns = _turns(*[(index, "content " * 20) for index in range(12)])
-    windows = build_extraction_windows(turns, conversation_id="overlap", target_tokens=40, max_tokens=70, overlap_ratio=0.25)
+    windows = build_extraction_windows(turns, conversation_id="overlap", target_tokens=40, max_tokens=105, overlap_ratio=0.25)
     assert len(windows) >= 2
     overlap = set(windows[1].overlap_sequence_ids)
     owned = set(windows[1].owned_sequence_ids)
