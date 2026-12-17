@@ -1,14 +1,15 @@
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Protocol
 
 from apps.api_gateway.config.setting import settings
 from services.conversation.meeting_pipeline.llm import generate_structured
+from services.daily_briefing.timezones import to_local
 from services.llm.router import LLMCapability, LLMRouter
-from services.mobile_call.chunker import chunk_text, inspect_wav, join_segments, plan_segments
+from services.mobile_call.chunker import TranscribedSegment, chunk_text, inspect_wav, join_segments, plan_segments
 from services.mobile_call.prompts import CONSOLIDATE_BACKGROUND, EXTRACT_BACKGROUND, ROLLUP_BACKGROUND
 from services.mobile_call.schemas import CallExtraction, RunningSummary
 from services.queue.streams import NonRetryableQueueError
@@ -57,7 +58,7 @@ class CallRepository(Protocol):
 Extract = Callable[[str], Awaitable[CallExtraction]]
 Consolidate = Callable[[list[CallExtraction]], Awaitable[CallExtraction]]
 Rollup = Callable[[str, str], Awaitable[str]]
-Transcribe = Callable[[Path], Awaitable[str]]
+Transcribe = Callable[[Path], Awaitable[str | TranscribedSegment]]
 Split = Callable[[Path, list[tuple[float, float]], Path], Awaitable[list[Path]]]
 
 
@@ -85,45 +86,60 @@ async def extract_with_fallback(primary: Extract, fallback: Extract, transcript:
             raise MobileCallFailed(str(error)[:300]) from error
 
 
-async def extract_call(router: LLMRouter, transcript: str) -> CallExtraction:
+def _call_calendar(job: MobileCallJob) -> dict[str, str]:
+    # Use the same zone as the mobile-call reminder scheduler.
+    reminder_time_zone = "Asia/Kolkata"
+    calendar = {"reminderTimeZone": reminder_time_zone}
+    for key, timestamp in (("localStartDate", job.started_at), ("localEndDate", job.ended_at)):
+        try:
+            recorded = datetime.fromisoformat(timestamp)
+        except ValueError:
+            continue
+        if recorded.tzinfo is not None:
+            calendar[key] = to_local(recorded, reminder_time_zone).date().isoformat()
+    return calendar
+
+
+async def _extract_result(
+    router: LLMRouter, prompt: str, payload: dict[str, Any], background: str,
+) -> CallExtraction:
     try:
-        response, _, _ = await generate_structured(
-            router,
-            LLMCapability.SEMANTIC_EXTRACTION,
-            "mobile_call_extract",
-            CallExtraction,
-            {"transcript": transcript},
-            background=EXTRACT_BACKGROUND,
-            stage="mobile_call",
-        )
+        for instruction in (background, f"{background} The previous response omitted the summary. Return a supported, non-empty summary."):
+            response, _, _ = await generate_structured(
+                router,
+                LLMCapability.SEMANTIC_EXTRACTION,
+                prompt,
+                CallExtraction,
+                payload,
+                background=instruction,
+                stage="mobile_call",
+            )
+            result = response if isinstance(response, CallExtraction) else CallExtraction.model_validate(response)
+            if result.summary:
+                return result
     except Exception as error:
         raise MobileCallFailed(str(error)[:300]) from error
-    if not isinstance(response, CallExtraction):
-        return CallExtraction.model_validate(response)
-    return response
+    raise MobileCallFailed("The model returned no call summary.")
+
+
+async def extract_call(router: LLMRouter, transcript: str, *, job: MobileCallJob | None = None) -> CallExtraction:
+    payload: dict[str, Any] = {"transcript": transcript}
+    if job is not None:
+        payload["callCalendar"] = _call_calendar(job)
+    return await _extract_result(router, "mobile_call_extract", payload, EXTRACT_BACKGROUND)
 
 
 async def consolidate_call(router: LLMRouter, partials: list[CallExtraction]) -> CallExtraction:
-    payload = json.dumps([item.model_dump() for item in partials], ensure_ascii=False)
-    try:
-        response, _, _ = await generate_structured(
-            router,
-            LLMCapability.SEMANTIC_EXTRACTION,
-            "mobile_call_consolidate",
-            CallExtraction,
-            {"partials": payload},
-            background=CONSOLIDATE_BACKGROUND,
-            stage="mobile_call",
-        )
-    except Exception as error:
-        raise MobileCallFailed(str(error)[:300]) from error
-    if not isinstance(response, CallExtraction):
-        return CallExtraction.model_validate(response)
-    return response
+    return await _extract_result(
+        router,
+        "mobile_call_consolidate",
+        {"partials": [item.model_dump() for item in partials]},
+        CONSOLIDATE_BACKGROUND,
+    )
 
 
 async def rollup_summary(router: LLMRouter, previous: str, summary: str) -> str:
-    if not previous.strip():
+    if not previous.strip() and len(summary) <= 3500:
         return summary.strip()
     response, _, _ = await generate_structured(
         router,
@@ -186,7 +202,9 @@ async def run_mobile_call(
     splitter = split or _split_beside(audio_path)
     try:
         parts = await splitter(audio_path, spans, audio_path.parent)
-        pieces: list[tuple[float, str]] = []
+        if len(parts) != len(spans):
+            raise RuntimeError("The call recording is missing one or more audio segments.")
+        pieces: list[tuple[float, str | TranscribedSegment]] = []
         for span, part in zip(spans, parts):
             pieces.append((span[0], await transcribe(part)))
     except STTPermanentAudioError as error:

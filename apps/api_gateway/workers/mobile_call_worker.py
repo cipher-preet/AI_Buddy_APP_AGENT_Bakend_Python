@@ -69,7 +69,7 @@ async def handle_mobile_call_event(event: EventEnvelope) -> None:
                 path,
                 repository,
                 transcribe=transcribe_segment,
-                extract=lambda text: extract_call(router, text),
+                extract=lambda text: extract_call(router, text, job=job),
                 consolidate=lambda partials: consolidate_call(router, partials),
                 rollup=lambda previous, summary: rollup_summary(router, previous, summary),
             )

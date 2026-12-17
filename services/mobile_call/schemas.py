@@ -34,14 +34,14 @@ class CallExtraction(BaseModel):
     @field_validator("summary", mode="before")
     @classmethod
     def _summary(cls, value: object) -> str:
-        return str(value or "").strip()[:4000]
+        return str(value or "").strip()[:12000]
 
     @field_validator("followUps", "reminders", mode="before")
     @classmethod
     def _lists(cls, value: object) -> list:
         if not isinstance(value, list):
             return []
-        return value[:20]
+        return value[:60]
 
 
 class RunningSummary(BaseModel):

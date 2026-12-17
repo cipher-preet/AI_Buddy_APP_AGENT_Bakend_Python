@@ -4,6 +4,7 @@ import asyncio
 from pathlib import Path
 
 from services.meeting_extension.ffmpeg_audio import resolve_ffmpeg_bin
+from services.mobile_call.chunker import TranscribedSegment
 from services.speech.transcription_router import transcribe_from_path_with_fallback
 
 
@@ -44,11 +45,14 @@ async def split_wav(source: Path, spans: list[tuple[float, float]], directory: P
     return outputs
 
 
-async def transcribe_segment(path: Path) -> str:
-    """Deepgram first, then Sarvam. Audio is never sent to a text model."""
+async def transcribe_segment(path: Path) -> TranscribedSegment:
+    """Preserve the speech provider’s transcript and uncertainty signal."""
     result = await transcribe_from_path_with_fallback(
         str(path),
         path.name,
         "audio/wav",
     )
-    return str((result or {}).get("transcript") or "").strip()
+    return TranscribedSegment(
+        text=str((result or {}).get("transcript") or "").strip(),
+        uncertain=bool((result or {}).get("is_uncertain_transcript")),
+    )

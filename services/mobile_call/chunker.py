@@ -2,9 +2,20 @@ from __future__ import annotations
 
 import re
 import wave
+from dataclasses import dataclass
 from pathlib import Path
 
 from services.conversation.transcript import estimate_tokens
+
+
+@dataclass(frozen=True)
+class TranscribedSegment:
+    text: str
+    uncertain: bool = False
+
+
+_SPEAKER_PREFIX = re.compile(r"^\[(?:Segment \d+ )?Speaker \d+\]\s*")
+_SEGMENT_HEADER = re.compile(r"\[\d{2,}:\d{2}(?: \| transcription uncertain)?\]")
 
 
 def inspect_wav(path: Path) -> tuple[float, int]:
@@ -65,47 +76,78 @@ def plan_segments(
     return spans or [(0.0, duration)]
 
 
+def _split_line(line: str, budget: int) -> list[str]:
+    if estimate_tokens(line) <= budget:
+        return [line]
+
+    speaker = _SPEAKER_PREFIX.match(line)
+    prefix = speaker.group() if speaker and estimate_tokens(speaker.group()) < budget else ""
+    remaining = line[len(prefix):]
+    parts: list[str] = []
+    while remaining:
+        if estimate_tokens(prefix + remaining) <= budget:
+            parts.append(prefix + remaining)
+            break
+        end = min(len(remaining), budget * 4)
+        while end > 1 and estimate_tokens(prefix + remaining[:end]) > budget:
+            end //= 2
+        # Prefer a word boundary when a long utterance must span model requests.
+        boundary = remaining.rfind(" ", end // 2, end)
+        if boundary > 0:
+            end = boundary
+        parts.append(prefix + remaining[:end].rstrip())
+        remaining = remaining[end:].lstrip()
+    return parts
+
+
 def chunk_text(text: str, token_budget: int = 8000) -> list[str]:
-    """Split transcript text only after it exceeds the model budget."""
+    """Keep complete utterances together and carry speaker tags across long ones."""
     cleaned = (text or "").strip()
     if not cleaned:
         return []
-    if estimate_tokens(cleaned) <= token_budget:
+    budget = max(1, token_budget)
+    if estimate_tokens(cleaned) <= budget:
         return [cleaned]
 
     chunks: list[str] = []
     current = ""
-    for part in re.split(r"\n+", cleaned):
-        piece = part.strip()
-        if not piece:
+    segment_header = ""
+    header_pending = False
+    line_budget = budget
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if not line:
             continue
-        candidate = f"{current}\n{piece}".strip() if current else piece
-        if estimate_tokens(candidate) <= token_budget:
-            current = candidate
+        if _SEGMENT_HEADER.fullmatch(line):
+            segment_header = f"{line}\n"
+            header_pending = True
+            line_budget = max(1, budget - estimate_tokens(segment_header) - 1)
             continue
-        if current:
-            chunks.append(current)
-            current = ""
-        if estimate_tokens(piece) <= token_budget:
-            current = piece
-            continue
-        window = max(200, token_budget * 4)
-        for offset in range(0, len(piece), window):
-            sliced = piece[offset : offset + window].strip()
-            if sliced:
-                chunks.append(sliced)
+        for piece in _split_line(line, line_budget):
+            entry = segment_header + piece if header_pending else piece
+            candidate = f"{current}\n{entry}" if current else entry
+            if current and estimate_tokens(candidate) > budget:
+                chunks.append(current)
+                current = segment_header + piece
+            else:
+                current = candidate
+            header_pending = False
     if current:
         chunks.append(current)
-    return chunks or [cleaned]
+    return chunks
 
 
-def join_segments(pieces: list[tuple[float, str]]) -> str:
-    lines: list[str] = []
-    for start, text in pieces:
+def join_segments(pieces: list[tuple[float, str | TranscribedSegment]]) -> str:
+    sections: list[str] = []
+    for index, (start, segment) in enumerate(pieces, 1):
+        text = segment.text if isinstance(segment, TranscribedSegment) else segment
         cleaned = (text or "").strip()
         if not cleaned:
             continue
-        minutes = int(start // 60)
-        seconds = int(start % 60)
-        lines.append(f"[{minutes:02d}:{seconds:02d}] {cleaned}")
-    return "\n".join(lines)
+        if len(pieces) > 1:
+            # Diarization IDs can be reassigned in every speech request.
+            cleaned = re.sub(r"^\[Speaker (\d+)\]", rf"[Segment {index} Speaker \1]", cleaned, flags=re.MULTILINE)
+        minutes, seconds = divmod(int(start), 60)
+        quality = " | transcription uncertain" if isinstance(segment, TranscribedSegment) and segment.uncertain else ""
+        sections.append(f"[{minutes:02d}:{seconds:02d}{quality}]\n{cleaned}")
+    return "\n\n".join(sections)
