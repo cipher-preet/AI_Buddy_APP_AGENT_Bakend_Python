@@ -66,6 +66,12 @@ class ConversationInactivityScanner:
             for conversation in await find_abandoned(abandoned_before):
                 if str(conversation.id) not in seen:
                     stale_conversations.append(conversation)
+        find_empty = getattr(self.repository, "find_empty_abandoned_conversations", None)
+        if find_empty is not None:
+            seen = {str(conversation.id) for conversation in stale_conversations}
+            for conversation in await find_empty(stale_cutoff):
+                if str(conversation.id) not in seen:
+                    stale_conversations.append(conversation)
         for conversation in stale_conversations:
             conversation_id = str(conversation.id)
             republish_count = conversation_republishes.record(conversation_id)

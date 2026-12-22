@@ -52,6 +52,8 @@ class ConversationFinalizationCoordinator:
                 return
 
         chunks = await self.repository.list_transcript_chunks(conversation_id)
+        if await self._complete_if_empty_session(conversation_id, conversation, chunks):
+            return
         windows = await self.repository.list_conversation_windows(conversation_id)
         skippable, unresolved, accounting = _session_readiness(conversation, chunks, windows)
 
@@ -271,6 +273,41 @@ class ConversationFinalizationCoordinator:
             {"_id": to_mongo_id(conversation_id)},
             {"$set": {"lastAccounting": accounting, "updatedAt": utc_now()}},
         )
+
+    async def _complete_if_empty_session(self, conversation_id: str, conversation, chunks) -> bool:
+        if getattr(conversation, "sourceType", None) == "meeting_extension":
+            return False
+        if chunks or int(getattr(conversation, "receivedAudioChunkCount", 0) or 0) > 0:
+            return False
+        expected_last = conversation.expectedLastSequence
+        if expected_last is not None and int(expected_last) > 0:
+            return False
+        count_audio = getattr(self.repository, "count_audio_chunks", None)
+        if count_audio is not None and await count_audio(conversation_id) > 0:
+            return False
+        if conversation.status == ConversationStatus.RECORDING:
+            return False
+
+        print(
+            "Finalization closing empty conversation:",
+            {"conversationId": conversation_id, "status": conversation.status.value},
+        )
+        if conversation.status != ConversationStatus.FINALIZING:
+            transitioned = await self._safe_transition(
+                conversation_id,
+                ConversationStatus.FINALIZING,
+                {"missingSequences": [], "expectedLastSequence": conversation.expectedLastSequence},
+            )
+            if not transitioned:
+                current = await self.repository.get_conversation(conversation_id)
+                if not current or current.status != ConversationStatus.FINALIZING:
+                    return False
+        await self._safe_transition(
+            conversation_id,
+            ConversationStatus.COMPLETED,
+            {"missingSequences": [], "lastError": None},
+        )
+        return True
 
     async def _safe_transition(self, conversation_id: str, target: ConversationStatus, updates: dict | None = None) -> bool:
         current = await self.repository.get_conversation(conversation_id)

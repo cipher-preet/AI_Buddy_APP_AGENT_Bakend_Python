@@ -144,6 +144,9 @@ class MemoryTranscriptRepository:
     async def get_audio_chunk(self, *args, **kwargs):
         return None
 
+    async def count_audio_chunks(self, conversation_id):
+        return 0
+
     async def get_extraction_run(self, *args, **kwargs):
         return None
 

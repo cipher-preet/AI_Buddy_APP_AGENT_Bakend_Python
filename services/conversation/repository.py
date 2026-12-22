@@ -263,6 +263,11 @@ class ConversationRepository:
             }
         )
 
+    async def count_audio_chunks(self, conversation_id: str) -> int:
+        return await self.db.audio_chunks.count_documents(
+            {"conversationId": {"$in": mongo_id_candidates(conversation_id)}}
+        )
+
     async def mark_transcript_chunk_processing(self, conversation_id: str, sequence_number: int) -> bool:
         result = await self.db.transcript_chunks.update_one(
             {
@@ -1317,6 +1322,28 @@ class ConversationRepository:
                 "expectedLastSequence": {"$ne": None},
                 "updatedAt": {"$lte": before},
                 "receivedAudioChunkCount": {"$gt": 0},
+            }
+        ).limit(limit)
+        return [ConversationDocument.model_validate(doc) async for doc in cursor]
+
+    async def find_empty_abandoned_conversations(self, before: datetime, limit: int = 100) -> list[ConversationDocument]:
+        """Stopped sessions that never received audio stay in Transcribing forever unless closed."""
+        cursor = self.db.conversations.find(
+            {
+                "status": {
+                    "$in": [
+                        ConversationStatus.STOP_REQUESTED.value,
+                        ConversationStatus.WAITING_FOR_TRANSCRIPTS.value,
+                        ConversationStatus.FINALIZING.value,
+                    ]
+                },
+                "updatedAt": {"$lte": before},
+                "sourceType": {"$ne": "meeting_extension"},
+                "expectedLastSequence": {"$in": [0, None]},
+                "$or": [
+                    {"receivedAudioChunkCount": {"$lte": 0}},
+                    {"receivedAudioChunkCount": {"$exists": False}},
+                ],
             }
         ).limit(limit)
         return [ConversationDocument.model_validate(doc) async for doc in cursor]
