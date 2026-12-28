@@ -30,6 +30,10 @@ MEDIA_POLL_SECONDS = 15
 MEDIA_WAIT_LIMIT = timedelta(minutes=20)
 LIVE_STATUSES = {"in_call_not_recording", "in_call_recording", "call_ended", "done"}
 POST_CALL_STATUSES = {"call_ended", "done", "fatal"}
+IN_CALL_STATUSES = {"in_call_not_recording", "in_call_recording"}
+EMPTY_ROOM_SECONDS = 20
+CLIENT_CLOSE_GRACE = 60
+BOT_NAME = "KukuNotes Recorder"
 
 
 class RecordingNotReady(RuntimeError):
@@ -39,6 +43,51 @@ class RecordingNotReady(RuntimeError):
 def other_recording(message: str) -> bool:
     text = message.lower()
     return "already being recorded in the browser" in text or "already recording a meeting" in text
+
+
+def meeting_removed(message: str) -> bool:
+    text = message.lower()
+    return "calendar event" in text or "meeting link" in text or "event is unavailable" in text
+
+
+def is_recorder_name(name: str) -> bool:
+    return "kukunotes" in name.lower()
+
+
+def human_participants(bot: dict) -> list[dict] | None:
+    """People in the call, excluding this recorder. None when the provider sent no roster."""
+    people = bot.get("meeting_participants")
+    if people is None:
+        people = bot.get("participants")
+    if not isinstance(people, list):
+        return None
+    humans = []
+    for person in people:
+        if not isinstance(person, dict):
+            continue
+        if person.get("is_bot") or is_recorder_name(str(person.get("name") or "")):
+            continue
+        humans.append(person)
+    return humans
+
+
+def automatic_leave(max_seconds: int) -> dict:
+    """Leave once humans are gone. The recorder's own name is not counted as a person."""
+    return {
+        "waiting_room_timeout": 600,
+        "noone_joined_timeout": 300,
+        "everyone_left_timeout": EMPTY_ROOM_SECONDS,
+        "in_call_not_recording_timeout": 300,
+        "recording_permission_denied_timeout": 30,
+        "in_call_recording_timeout": max_seconds,
+        "bot_detection": {
+            "using_participant_names": {
+                "timeout": EMPTY_ROOM_SECONDS,
+                "activate_after": 60,
+                "matches": ["kukunotes"],
+            },
+        },
+    }
 ATTENDANCE_POLL_SECONDS = 15
 
 
@@ -171,6 +220,49 @@ class MeetingBotWorker:
         if not result.matched_count:
             raise LeaseExpired
 
+    async def request_leave(self, run: dict) -> str:
+        """Ask Recall to leave. Already-left and duplicate calls do not raise."""
+        provider_id = str(run.get("providerId") or "")
+        if not re.fullmatch(r"[a-fA-F0-9-]{36}", provider_id):
+            return "gone"
+        try:
+            response = await self.recall("POST", f"/bot/{provider_id}/leave_call/")
+        except Exception as exc:
+            log.warning("meeting_bot_leave_failed run_id=%s error=%s", run.get("_id"), type(exc).__name__)
+            raise
+        if response.status_code in {200, 204}:
+            return "left"
+        if response.status_code == 404:
+            return "gone"
+        if response.status_code in {400, 409}:
+            return "retry"
+        response.raise_for_status()
+        return "left"
+
+    async def claim_departure(self, run: dict) -> None:
+        """One winner among cancel, empty-room, and tab-close. A lost race leaves the flag alone."""
+        if run.get("stopRequested"):
+            return
+        reason = None
+        match: dict = {}
+        closed = run.get("clientClosedAt")
+        empty = run.get("emptySince")
+        if closed and now() >= as_utc(closed) + timedelta(seconds=CLIENT_CLOSE_GRACE):
+            reason = "The app tab was closed."
+            match = {"clientClosedAt": closed}
+        elif empty and now() >= as_utc(empty) + timedelta(seconds=EMPTY_ROOM_SECONDS):
+            reason = "Everyone left the meeting."
+            match = {"emptySince": empty}
+        if not reason:
+            return
+        result = await self.runs.update_one(
+            {"_id": run["_id"], "lease": run["lease"], "stopRequested": {"$ne": True}, **match},
+            {"$set": {"stopRequested": True, "message": reason, "nextAt": now(), "updatedAt": now()}},
+        )
+        if result.modified_count:
+            run["stopRequested"] = True
+            run["message"] = reason
+
     async def defer_attendance(self, run: dict, until: datetime):
         # A callback or stop request can make the run due while the worker reads Recall.
         await self.runs.update_one({
@@ -179,7 +271,10 @@ class MeetingBotWorker:
         }, {"$set": {"nextAt": until, "attempts": 0, "updatedAt": now()}})
 
     async def terminal(self, run: dict, state: str, message: str | None = None):
-        await self.save(run, state=state, active=False, activeCapture=False, message=message or run.get("message"), url=None)
+        await self.save(
+            run, state=state, active=False, activeCapture=False,
+            message=message or run.get("message"), url=None, emptySince=None, clientClosedAt=None,
+        )
         if state == "failed" and run["state"] == "importing":
             await self.db.meeting_sessions.update_one(
                 {"_id": run["_id"], "captureSource": "meeting_bot", "pipelineStopEnqueued": {"$ne": True},
@@ -257,7 +352,7 @@ class MeetingBotWorker:
         )
         payload = {
             "meeting_url": checked.get("url") or run["url"],
-            "bot_name": "KukuNotes Recorder",
+            "bot_name": BOT_NAME,
             "metadata": {"kukunotes_run": str(run["_id"])},
             "recording_config": {
                 # One subject fills the frame. While someone shares or presents,
@@ -267,11 +362,7 @@ class MeetingBotWorker:
                 "video_mixed_participant_video_when_screenshare": "hide",
             },
             "chat": {"on_bot_join": {"send_to": "everyone", "message": "KukuNotes is recording this meeting for a transcript and notes."}},
-            "automatic_leave": {
-                "waiting_room_timeout": 600, "noone_joined_timeout": 300,
-                "in_call_not_recording_timeout": 300,
-                "recording_permission_denied_timeout": 30, "in_call_recording_timeout": checked["maxSeconds"],
-            },
+            "automatic_leave": automatic_leave(checked["maxSeconds"]),
         }
         if join_at > now() + timedelta(seconds=5):
             payload["join_at"] = join_at.isoformat()
@@ -294,39 +385,58 @@ class MeetingBotWorker:
             raise InvalidRecording("The recording service returned an invalid bot ID.")
         path = f"/bot/{provider_id}/"
         if not run.get("stopRequested"):
+            await self.claim_departure(run)
+        if not run.get("stopRequested"):
             try:
                 await self.node(run, "check")
             except WorkerRejected as error:
                 message = str(error)
-                if other_recording(message):
-                    response = await self.recall("POST", path + "leave_call/")
-                    if response.status_code not in {200, 400, 404, 409}:
-                        response.raise_for_status()
-                    await self.terminal(run, "cancelled" if run.get("eventId") else "failed", message)
+                if other_recording(message) or meeting_removed(message):
+                    outcome = await self.request_leave(run)
+                    if meeting_removed(message) and (run.get("startedAt") or outcome == "retry"):
+                        changes = {
+                            "stopRequested": True, "message": message,
+                            "nextAt": now() + timedelta(seconds=15),
+                        }
+                        if outcome == "left":
+                            changes["stopSent"] = True
+                        await self.save(run, **changes)
+                        return
+                    if outcome == "retry":
+                        await self.save(run, stopRequested=True, message=message, nextAt=now() + timedelta(seconds=15))
+                        return
+                    await self.terminal(run, "cancelled" if run.get("eventId") or meeting_removed(message) else "failed", message)
                     return
+                raise
         join_at = as_utc(run["joinAt"])
         state = run.get("providerStatus")
         if run.get("stopRequested") and other_recording(str(run.get("message") or "")):
-            response = await self.recall("POST", path + "leave_call/")
-            if response.status_code not in {200, 400, 404, 409}:
-                response.raise_for_status()
+            outcome = await self.request_leave(run)
+            if outcome == "retry":
+                await self.save(run, nextAt=now() + timedelta(seconds=15))
+                return
             await self.terminal(run, "cancelled" if run.get("eventId") else "failed", str(run.get("message")))
             return
         if run.get("stopRequested") and not run.get("stopSent") and state not in {"call_ended", "done", "fatal"}:
             if join_at > now() and state is None:
-                response = await self.recall("DELETE", path)
+                try:
+                    response = await self.recall("DELETE", path)
+                except Exception as exc:
+                    log.warning("meeting_bot_leave_failed run_id=%s error=%s", run.get("_id"), type(exc).__name__)
+                    raise
                 if response.is_success or response.status_code == 404:
                     await self.terminal(run, "cancelled")
                     return
                 if response.status_code not in {400, 409}:
                     response.raise_for_status()
-            response = await self.recall("POST", path + "leave_call/")
-            if response.status_code == 404:
+            outcome = await self.request_leave(run)
+            if outcome == "gone" and not run.get("startedAt"):
                 await self.terminal(run, "cancelled")
                 return
-            if response.status_code not in {400, 409}:
-                response.raise_for_status()
+            if outcome == "left":
                 await self.save(run, stopSent=True)
+            elif outcome == "retry":
+                await self.save(run, nextAt=now() + timedelta(seconds=15))
         if state == "done":
             await self.ensure_live_session(run, state)
             await self.save(run, state="importing", activeCapture=False, attempts=0, nextAt=now(),
@@ -406,6 +516,15 @@ class MeetingBotWorker:
                 changes["dashboardEnded"] = True
             if last == "in_call_recording" and not run.get("startedAt"):
                 changes["startedAt"] = now()
+            if last in IN_CALL_STATUSES and not run.get("stopRequested"):
+                humans = human_participants(bot)
+                if humans is not None:
+                    # A roster that is only the recorder is an empty room. Keep the
+                    # original timestamp so a person rejoining cancels the departure.
+                    changes["emptySince"] = None if humans else run.get("emptySince") or now()
+            if last in POST_CALL_STATUSES:
+                changes["emptySince"] = None
+                changes["clientClosedAt"] = None
             await self.save(run, **changes)
 
     async def ensure_live_session(self, run: dict, status: str | None):

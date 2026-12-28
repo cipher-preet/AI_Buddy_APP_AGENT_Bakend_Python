@@ -186,6 +186,35 @@ def test_attendance_publishes_the_live_meeting_on_the_dashboard():
     worker.defer_attendance.assert_not_awaited()
 
 
+def test_empty_room_timeout_ignores_the_recorder():
+    roster = {"meeting_participants": [
+        {"id": "bot", "name": "KukuNotes Recorder", "is_bot": True},
+        {"id": "human", "name": "Ada"},
+    ]}
+    assert [person["id"] for person in bot.human_participants(roster)] == ["human"]
+    assert bot.human_participants({"meeting_participants": [{"name": "KukuNotes Recorder"}]}) == []
+    assert bot.human_participants({}) is None
+    leave = bot.automatic_leave(1200)
+    assert leave["everyone_left_timeout"] == bot.EMPTY_ROOM_SECONDS
+    assert leave["bot_detection"]["using_participant_names"]["matches"] == ["kukunotes"]
+
+
+def test_leave_is_idempotent_when_the_call_is_already_closed():
+    worker = object.__new__(bot.MeetingBotWorker)
+    provider_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    request = httpx.Request("POST", f"https://us-east-1.recall.ai/api/v1/bot/{provider_id}/leave_call/")
+    worker.recall = AsyncMock(return_value=httpx.Response(409, request=request))
+    run = {"_id": "run-id", "providerId": provider_id}
+    assert asyncio.run(worker.request_leave(run)) == "retry"
+    worker.recall = AsyncMock(return_value=httpx.Response(404, request=request))
+    assert asyncio.run(worker.request_leave(run)) == "gone"
+    worker.recall = AsyncMock(return_value=httpx.Response(200, request=request))
+    assert asyncio.run(worker.request_leave(run)) == "left"
+    worker.recall = AsyncMock(side_effect=httpx.ConnectError("offline"))
+    with pytest.raises(httpx.ConnectError):
+        asyncio.run(worker.request_leave(run))
+
+
 def test_join_deadline_follows_the_meeting_end_and_otherwise_allows_five_minutes():
     start = datetime(2026, 11, 27, 5, 0, tzinfo=timezone.utc)
     assert bot.join_deadline(start, start + timedelta(minutes=45)) == start + timedelta(minutes=45)
