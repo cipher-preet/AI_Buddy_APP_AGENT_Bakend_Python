@@ -329,6 +329,8 @@ class Settings(BaseSettings):
     FIREBASE_SERVICE_ACCOUNT_JSON: str = ""
     GOOGLE_APPLICATION_CREDENTIALS: str = ""
     WORKER_CONCURRENCY: int = Field(default=4, ge=1, le=64)
+    # Pause claiming new jobs when the host is this full. In-flight jobs keep running.
+    WORKER_MEMORY_PRESSURE_PERCENT: float = Field(default=92, ge=50, le=99)
     AUDIO_WORKER_CONCURRENCY: int | None = Field(default=None, ge=1, le=64)
     STT_WORKER_CONCURRENCY: int | None = Field(default=None, ge=1, le=64)
     FINALIZATION_WORKER_CONCURRENCY: int | None = Field(default=None, ge=1, le=64)
@@ -339,6 +341,7 @@ class Settings(BaseSettings):
     WORKER_MAX_RETRIES: int = Field(default=5, ge=0, le=100)
     WORKER_GRACEFUL_SHUTDOWN_SECONDS: int = Field(default=30, ge=1, le=600)
     WORKER_TEMP_AUDIO_ROOT: str = "/tmp/buddy"
+    MEETING_MERGE_WORK_ROOT: str = ""
     WORKER_RETRY_BASE_SECONDS: float = Field(default=1, ge=0.1, le=300)
     WORKER_RETRY_MAX_SECONDS: float = Field(default=300, ge=1, le=3600)
 

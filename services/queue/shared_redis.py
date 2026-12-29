@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import os
 import time
 from urllib.parse import urlparse, urlunparse
@@ -44,13 +45,33 @@ def normalize_redis_url(url: str) -> str:
     return prefer_ipv4_loopback_url((url or "").strip()).rstrip("/")
 
 
+_LOCAL_REDIS_HOSTS = {
+    "127.0.0.1",
+    "localhost",
+    "::1",
+    "redis",
+    "host.docker.internal",
+}
+
+
 def is_cloud_redis_url(url: str) -> bool:
+    """True only for a remote Redis endpoint that needs a small client budget.
+
+    Docker Compose uses the hostname ``redis``. That used to be treated as
+    Redis Cloud, which capped the worker pool at the Essentials client limit
+    even though the local container has no such cap.
+    """
     host = (urlparse(normalize_redis_url(url)).hostname or "").lower()
-    if not host or host in {"127.0.0.1", "localhost", "::1"}:
+    if not host or host in _LOCAL_REDIS_HOSTS:
         return False
-    if host.endswith(".local"):
+    if host.endswith((".local", ".internal", ".localhost")):
         return False
-    return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        # Single-label names are compose or LAN hosts, not public Redis URLs.
+        return "." in host
+    return not (address.is_private or address.is_loopback or address.is_link_local)
 
 
 def is_redis_capacity_error(error: BaseException | None) -> bool:
@@ -92,7 +113,10 @@ def redis_pool_limit(url: str, requested: int | None = None) -> int:
     configured = int(requested if requested is not None else (settings.MINDMAP_REDIS_MAX_CONNECTIONS or 8))
     if is_cloud_redis_url(url):
         return max(2, min(configured, 8))
-    return max(2, min(configured, 64))
+    # Compose Redis is shared by the multiplexed poller, speech/vector BRPOP,
+    # retry relay, leases, and maintenance. Keep headroom above that set.
+    local_floor = max(configured, 16)
+    return max(2, min(local_floor, 64))
 
 
 def _process_client_name(label: str) -> str:

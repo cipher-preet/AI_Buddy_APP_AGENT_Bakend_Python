@@ -107,7 +107,12 @@ class ConversationProcessingWorkflow:
 
             if settings.ENABLE_INCREMENTAL_MEETING_PROCESSING:
                 windows = await self.repository.list_conversation_windows(conversation_id)
-                unwindowed = await self.repository.count_unwindowed_non_empty_transcripts(conversation_id)
+                # Finalization only windows sequences through expectedLastSequence.
+                # Counting later chunks here re-queues finalization forever.
+                unwindowed = await self.repository.count_unwindowed_non_empty_transcripts(
+                    conversation_id,
+                    through_sequence=conversation.expectedLastSequence,
+                )
                 incomplete = [
                     window
                     for window in windows

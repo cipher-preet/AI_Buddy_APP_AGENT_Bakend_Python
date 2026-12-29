@@ -234,6 +234,40 @@ def process_rss_mb() -> float | None:
         return None
 
 
+_last_memory_pressure_log = 0.0
+
+
+def memory_pressure_active(threshold: float | None = None) -> bool:
+    """True when the host is too full to start more ffmpeg/STT work."""
+    percent = system_memory_percent()
+    if percent is None:
+        return False
+    if threshold is None:
+        try:
+            from apps.api_gateway.config.setting import settings
+
+            threshold = float(getattr(settings, "WORKER_MEMORY_PRESSURE_PERCENT", 92) or 92)
+        except Exception:
+            threshold = 92.0
+    return percent >= float(threshold)
+
+
+async def wait_for_memory_headroom(sleep_seconds: float = 2.0) -> bool:
+    """Sleep and return True when callers should skip claiming new work."""
+    global _last_memory_pressure_log
+    if not memory_pressure_active():
+        return False
+    now = time.monotonic()
+    if now - _last_memory_pressure_log >= 30:
+        diag_log(
+            "memory_pressure_pause",
+            system_memory_percent=system_memory_percent(),
+        )
+        _last_memory_pressure_log = now
+    await asyncio.sleep(max(0.5, float(sleep_seconds)))
+    return True
+
+
 def system_memory_percent() -> float | None:
     try:
         meminfo: dict[str, float] = {}

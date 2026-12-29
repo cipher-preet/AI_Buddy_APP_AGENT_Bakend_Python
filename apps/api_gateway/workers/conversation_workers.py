@@ -546,6 +546,23 @@ async def run_inactivity_scanner() -> None:
         await asyncio.sleep(interval)
 
 
+async def _xrange_retry_stream():
+    return await redis_client.xrange(
+        settings.REDIS_RETRY_STREAM, min="-", max="+", count=100
+    )
+
+
+async def _read_retry_stream():
+    """Read due retry rows, dropping idle sockets once if Redis timed out."""
+    try:
+        return await _xrange_retry_stream()
+    except (RedisTimeoutError, ConnectionError):
+        from services.queue.shared_redis import recycle_broken_redis_pool
+
+        await recycle_broken_redis_pool()
+        return await _xrange_retry_stream()
+
+
 async def run_retry_relay() -> None:
     import time
 
@@ -553,9 +570,7 @@ async def run_retry_relay() -> None:
     window = RetryRelayWindow()
     while True:
         try:
-            entries = await redis_client.xrange(
-                settings.REDIS_RETRY_STREAM, min="-", max="+", count=100
-            )
+            entries = await _read_retry_stream()
             now = time.time()
             for message_id, fields in entries:
                 window.messages_scanned += 1

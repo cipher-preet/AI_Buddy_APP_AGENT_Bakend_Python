@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 
 from apps.api_gateway.config.setting import settings
@@ -163,19 +164,243 @@ async def maintain_goal_redis(redis) -> dict[str, int]:
     return totals
 
 
+STALE_SPEECH_IDLE_SECONDS = 7200
+DEAD_LETTER_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
+TERMINAL_SPEECH_STATUSES = {"completed", "failed"}
+PROTECTED_KEY_PREFIXES = (
+    "buddy:",
+    "speech_job:",
+    "speech_vector_done:",
+    "queue_api:",
+    "phase2",
+)
+PROTECTED_EXACT_KEYS = {
+    "speech_transcribe_queue",
+    "completed_speech_queue",
+    "speech_transcribe_queue:migrating",
+    "speech_transcribe_queue:migration_failed",
+    "completed_speech_queue:migrating",
+    "completed_speech_queue:migration_failed",
+}
+
+
+def is_protected_redis_key(key: str) -> bool:
+    name = str(key or "")
+    if name in PROTECTED_EXACT_KEYS:
+        return True
+    return name.startswith(PROTECTED_KEY_PREFIXES)
+
+
+def _job_id_from_queue_payload(raw: Any) -> str:
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw or "")
+    text = text.strip()
+    if not text:
+        return ""
+    if text[0] != "{":
+        return text
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    nested = payload.get("payload") if isinstance(payload.get("payload"), dict) else {}
+    return str(
+        payload.get("job_id")
+        or payload.get("jobId")
+        or nested.get("job_id")
+        or nested.get("jobId")
+        or ""
+    ).strip()
+
+
+async def _active_speech_job_ids(redis) -> set[str]:
+    from services.queue.redis_queue import COMPLETED_SPEECH_QUEUE, SPEECH_QUEUE
+
+    active: set[str] = set()
+    for queue in (SPEECH_QUEUE, COMPLETED_SPEECH_QUEUE):
+        try:
+            rows = await redis.lrange(queue, 0, -1)
+        except Exception:
+            rows = []
+        for row in rows or []:
+            job_id = _job_id_from_queue_payload(row)
+            if job_id:
+                active.add(job_id)
+    for stream in (settings.REDIS_SPEECH_STREAM, settings.REDIS_VECTOR_STREAM):
+        try:
+            rows = await redis.xrange(stream, min="-", max="+", count=500)
+        except Exception:
+            rows = []
+        for row in rows or []:
+            fields = row[1] if isinstance(row, (list, tuple)) and len(row) > 1 else {}
+            if not isinstance(fields, dict):
+                continue
+            raw_event = fields.get("event") or fields.get(b"event") or ""
+            job_id = _job_id_from_queue_payload(raw_event)
+            if job_id:
+                active.add(job_id)
+    return active
+
+
+async def cleanup_stale_speech_jobs(redis) -> dict[str, int]:
+    """Expire or drop finished speech hashes. Leave queued and in-flight jobs alone."""
+    expired = 0
+    deleted = 0
+    active_ids = await _active_speech_job_ids(redis)
+    async for key in redis.scan_iter(match="speech_job:*", count=100):
+        name = key.decode("utf-8", errors="replace") if isinstance(key, bytes) else str(key)
+        job_id = name.split(":", 1)[1] if ":" in name else ""
+        if not job_id or job_id in active_ids:
+            continue
+        try:
+            status = await redis.hget(name, "status")
+        except Exception:
+            continue
+        if isinstance(status, bytes):
+            status = status.decode("utf-8", errors="replace")
+        status = str(status or "").strip().lower()
+        if status not in TERMINAL_SPEECH_STATUSES:
+            continue
+        try:
+            ttl = int(await redis.ttl(name))
+        except Exception:
+            continue
+        idle = 0
+        try:
+            idle = int(await redis.object("IDLETIME", name) or 0)
+        except Exception:
+            idle = 0
+        try:
+            if idle >= STALE_SPEECH_IDLE_SECONDS:
+                await redis.delete(name)
+                deleted += 1
+            elif ttl < 0:
+                await redis.expire(name, STALE_SPEECH_IDLE_SECONDS)
+                expired += 1
+        except Exception:
+            continue
+    return {"speech_expired": expired, "speech_deleted": deleted}
+
+
+async def restore_missing_ttls(redis) -> dict[str, int]:
+    """Put the intended expiry back on dedupe and vector-done keys that lost it."""
+    from services.queue.atomic_publish import dedupe_ttl_seconds
+    from services.queue.redis_queue import SPEECH_JOB_TTL_SECONDS, VECTOR_DONE_PREFIX
+
+    restored = 0
+    targets = (
+        ("queue_api:event:*", dedupe_ttl_seconds()),
+        (f"{VECTOR_DONE_PREFIX}*", SPEECH_JOB_TTL_SECONDS),
+    )
+    for pattern, ttl_seconds in targets:
+        async for key in redis.scan_iter(match=pattern, count=100):
+            name = key.decode("utf-8", errors="replace") if isinstance(key, bytes) else str(key)
+            try:
+                ttl = int(await redis.ttl(name))
+            except Exception:
+                continue
+            if ttl >= 0:
+                continue
+            try:
+                await redis.expire(name, int(ttl_seconds))
+                restored += 1
+            except Exception:
+                continue
+    return {"ttl_restored": restored}
+
+
+async def cleanup_empty_dead_queues(redis) -> dict[str, int]:
+    """Delete empty leftover lists/streams. Never touch live buddy, meeting, or job keys."""
+    deleted = 0
+    async for key in redis.scan_iter(count=100):
+        name = key.decode("utf-8", errors="replace") if isinstance(key, bytes) else str(key)
+        if is_protected_redis_key(name):
+            continue
+        lowered = name.lower()
+        if "meeting" in lowered or "calendar" in lowered or "reminder" in lowered:
+            continue
+        try:
+            kind = await redis.type(name)
+        except Exception:
+            continue
+        if isinstance(kind, bytes):
+            kind = kind.decode("utf-8", errors="replace")
+        kind = str(kind or "")
+        length = None
+        try:
+            if kind == "list":
+                length = int(await redis.llen(name))
+            elif kind == "stream":
+                length = int(await redis.xlen(name))
+        except Exception:
+            continue
+        if length == 0:
+            try:
+                await redis.delete(name)
+                deleted += 1
+            except Exception:
+                continue
+    return {"empty_queues_deleted": deleted}
+
+
+async def trim_dead_letter_stream(redis) -> dict[str, int]:
+    """Drop dead-letter entries older than 7 days. Keep the stream and recent failures."""
+    stream = settings.REDIS_DEAD_LETTER_STREAM
+    try:
+        before = int(await redis.xlen(stream))
+    except Exception:
+        return {"dead_letter_trimmed": 0}
+    if before <= 0:
+        return {"dead_letter_trimmed": 0}
+    cutoff_ms = int(time.time() * 1000) - DEAD_LETTER_RETENTION_MS
+    try:
+        await redis.xtrim(stream, minid=f"{cutoff_ms}-0", approximate=False)
+        after = int(await redis.xlen(stream))
+    except Exception:
+        return {"dead_letter_trimmed": 0}
+    return {"dead_letter_trimmed": max(0, before - after)}
+
+
+async def run_stale_redis_cleanup(redis) -> dict[str, int]:
+    totals = {
+        "speech_expired": 0,
+        "speech_deleted": 0,
+        "ttl_restored": 0,
+        "empty_queues_deleted": 0,
+        "dead_letter_trimmed": 0,
+    }
+    for result in (
+        await cleanup_stale_speech_jobs(redis),
+        await restore_missing_ttls(redis),
+        await cleanup_empty_dead_queues(redis),
+        await trim_dead_letter_stream(redis),
+    ):
+        totals.update(result)
+    return totals
+
+
 async def run_redis_maintenance_once() -> None:
     from services.queue.redis_queue import get_conversation_redis_client
 
-    conversation = await maintain_conversation_redis(get_conversation_redis_client())
+    client = get_conversation_redis_client()
+    conversation = await maintain_conversation_redis(client)
+    cleanup = await run_stale_redis_cleanup(client)
     goals = {"reaped": 0, "trimmed": 0}
     if (settings.GOAL_REDIS_URL or "").strip():
         from services.goals.redis_client import get_goal_redis_client
 
         goals = await maintain_goal_redis(get_goal_redis_client())
-    if conversation["reaped"] or conversation["trimmed"] or goals["reaped"] or goals["trimmed"]:
+    if (
+        conversation["reaped"]
+        or conversation["trimmed"]
+        or goals["reaped"]
+        or goals["trimmed"]
+        or any(cleanup.values())
+    ):
         print(
             "Redis maintenance:",
-            {"conversation": conversation, "goals": goals},
+            {"conversation": conversation, "goals": goals, "cleanup": cleanup},
             flush=True,
         )
 

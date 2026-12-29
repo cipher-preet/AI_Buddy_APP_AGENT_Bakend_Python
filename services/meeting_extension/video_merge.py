@@ -76,7 +76,7 @@ async def _merge_passes(db, meeting_session_id: str, user_id: str, expected: int
 def merge_work_root() -> Path:
     """Video chunks must not land on the worker's RAM disk.
 
-    The AWS worker mounts /tmp as a 1GB tmpfs. A meeting's chunks, their cleaned
+    The AWS worker mounts /tmp as a RAM disk. A meeting's chunks, their cleaned
     copies, and the concat output all counted as memory and the kernel killed the
     worker (exit 137) before the recording could be saved.
     """

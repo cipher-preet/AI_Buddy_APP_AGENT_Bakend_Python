@@ -369,6 +369,10 @@ class GoalStreamsRunner:
         )
         try:
             while not self._shutdown.is_set():
+                from services.observability.diagnostics import wait_for_memory_headroom
+
+                if await wait_for_memory_headroom():
+                    continue
                 slots = self._max_active - self._active
                 if slots <= 0:
                     await asyncio.sleep(0.08)

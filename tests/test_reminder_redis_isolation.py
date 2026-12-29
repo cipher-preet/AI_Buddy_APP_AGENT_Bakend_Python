@@ -97,25 +97,65 @@ def test_retry_relay_survives_conversation_redis_timeout(monkeypatch):
     from apps.api_gateway.workers import conversation_workers
 
     calls = {"n": 0}
+    recycled = {"n": 0}
 
     async def fake_xrange(*args, **kwargs):
         calls["n"] += 1
-        if calls["n"] == 1:
-            raise RedisTimeoutError("Timeout reading from 127.0.0.1:6379")
+        if calls["n"] <= 2:
+            raise RedisTimeoutError("Timeout reading from redis:6379")
         raise asyncio.CancelledError()
+
+    async def fake_recycle(_client=None):
+        recycled["n"] += 1
 
     async def instant_sleep(_seconds):
         return None
 
     monkeypatch.setattr(conversation_workers.redis_client, "xrange", fake_xrange)
     monkeypatch.setattr(conversation_workers.asyncio, "sleep", instant_sleep)
+    monkeypatch.setattr(
+        "services.queue.shared_redis.recycle_broken_redis_pool",
+        fake_recycle,
+    )
 
     async def run():
         with pytest.raises(asyncio.CancelledError):
             await conversation_workers.run_retry_relay()
 
     asyncio.run(run())
-    assert calls["n"] >= 2
+    assert recycled["n"] >= 1
+    assert calls["n"] >= 3
+
+
+def test_retry_relay_retries_xrange_after_timeout(monkeypatch):
+    import asyncio
+
+    from redis.exceptions import TimeoutError as RedisTimeoutError
+
+    from apps.api_gateway.workers import conversation_workers
+
+    calls = {"n": 0}
+    recycled = {"n": 0}
+
+    async def fake_xrange(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RedisTimeoutError("Timeout reading from redis:6379")
+        return []
+
+    async def fake_recycle(_client=None):
+        recycled["n"] += 1
+
+    monkeypatch.setattr(conversation_workers.redis_client, "xrange", fake_xrange)
+    monkeypatch.setattr(
+        "services.queue.shared_redis.recycle_broken_redis_pool",
+        fake_recycle,
+    )
+
+    entries = asyncio.run(conversation_workers._read_retry_stream())
+    assert entries == []
+    assert calls["n"] == 2
+    assert recycled["n"] == 1
 
 
 def test_supervised_worker_restarts_after_timeout(monkeypatch):

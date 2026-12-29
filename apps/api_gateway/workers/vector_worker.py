@@ -298,6 +298,10 @@ async def start_vector_consumer():
 
     while True:
         try:
+            from services.observability.diagnostics import wait_for_memory_headroom
+
+            if await wait_for_memory_headroom():
+                continue
             job_id = await pop_completed_speech_job()
 
             if not job_id:

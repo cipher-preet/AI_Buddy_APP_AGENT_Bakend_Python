@@ -12,6 +12,7 @@ from services.queue.capacity import (
 from services.queue.maintenance import should_reap_pending
 from services.queue.shared_redis import (
     capacity_backoff_seconds,
+    is_cloud_redis_url,
     is_redis_capacity_error,
     is_windows_socket_abort,
     redis_pool_limit,
@@ -158,8 +159,13 @@ def test_capacity_backoff_and_supervisor_delay():
 
 
 def test_cloud_pool_stays_under_essentials_budget():
+    assert is_cloud_redis_url("rediss://example.redislabs.com:12345")
+    assert not is_cloud_redis_url("redis://127.0.0.1:6379")
+    assert not is_cloud_redis_url("redis://:secret@redis:6379/0")
+    assert not is_cloud_redis_url("redis://10.0.0.8:6379/0")
     assert redis_pool_limit("rediss://example.redislabs.com:12345", 16) == 8
     assert redis_pool_limit("redis://127.0.0.1:6379", 16) == 16
+    assert redis_pool_limit("redis://:secret@redis:6379/0", 8) == 16
 
 
 def test_multiplex_uses_one_reader_for_many_streams():

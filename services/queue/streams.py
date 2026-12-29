@@ -19,7 +19,7 @@ from redis.exceptions import (
 )
 
 from apps.api_gateway.config.setting import settings
-from services.observability.diagnostics import diag_log
+from services.observability.diagnostics import diag_log, wait_for_memory_headroom
 from services.queue.factory import use_queue_api
 from services.queue.http_queue import QueueApiPublisher
 from services.queue.job_lease import (
@@ -341,6 +341,8 @@ class RedisStreamConsumer:
         )
         try:
             while not self._shutdown.is_set():
+                if await wait_for_memory_headroom():
+                    continue
                 await self.maybe_claim_stale()
                 if self._shutdown.is_set():
                     break
@@ -759,6 +761,8 @@ class MultiplexedStreamHub:
         )
         try:
             while not self._shutdown.is_set():
+                if await wait_for_memory_headroom():
+                    continue
                 had_work = False
                 claim_consumer = self.consumers[self._claim_index % len(self.consumers)]
                 self._claim_index += 1

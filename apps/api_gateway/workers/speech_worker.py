@@ -360,6 +360,10 @@ async def start_speech_consumer():
 
     while True:
         try:
+            from services.observability.diagnostics import wait_for_memory_headroom
+
+            if await wait_for_memory_headroom():
+                continue
             job = await pop_speech_job()
 
             if not job:
